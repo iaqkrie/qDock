@@ -53,3 +53,7 @@ qDock uses C++20, Win32, Direct3D 11, Direct2D, and DirectWrite.
 | `src/platform` | Windows shell and hardware integration |
 | `src/core` | Animation and timing |
 | `src/graphics` and `shaders` | Rendering and glass effects |
+
+## License
+
+qDock is licensed under the [GNU General Public License, version 3.0 only](LICENSE) (`GPL-3.0-only`).
