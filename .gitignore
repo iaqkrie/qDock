@@ -1,0 +1,16 @@
+.tools/
+build/
+.zig-cache/
+zig-cache/
+*.obj
+*.pdb
+.vs/
+.idea/
+out/
+cmake-build-*/
+CMakeUserPresets.json
+*.user
+*.exe
+*.zip
+.env
+.env.*
