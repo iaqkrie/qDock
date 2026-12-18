@@ -14,3 +14,9 @@ CMakeUserPresets.json
 *.zip
 .env
 .env.*
+
+/target/
+
+/graphify-out/cache/
+/graphify-out/.graphify*
+/graphify-out/manifest.json
