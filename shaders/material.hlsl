@@ -4,6 +4,11 @@ Texture2D<float4> content : register(t2);
 SamplerState linearClamp : register(s0);
 RWStructuredBuffer<uint> outputPixels : register(u0);
 
+struct GlassStyle {
+    float4 optics; // blur, refraction, edge thickness, highlights
+    float4 finish; // saturation, shadow
+    float4 tint;
+};
 cbuffer Layout {
     float2 resolution;
     float scale;
@@ -12,13 +17,23 @@ cbuffer Layout {
     float pitch;
     uint count;
     float topBar, matte, opened, hot;
-    float lightCard, hovered, pressed, mic;
+    float lightCard, mic;
+    float2 networkButtons;
+    float4 levels, media;
+    float4 islands[4], islandLight;
     float sound, brightness, soundDrag, brightnessDrag;
     float soundStretch, brightnessStretch, micPress, muted;
     float wifi, bluetooth, micAvailable, audioAvailable;
     float trayProgress, trayCenter, trayHeight, trayAnchor;
     float calendar, clockHot, micMotion, trackWidth;
     float4 panel, lens, wake;
+    float cursorLight, dockZoom, iconSize, contactBlur;
+    GlassStyle glassStyle, stripStyle;
+    float4 selector;
+    float3 accentColor;
+    float popupScale;
+    float3 micColor;
+    float clockRadius;
     // Hover, running, source extent in the atlas, normalized source origin.
     float4 items[128];
     float4 origins[128];
@@ -32,6 +47,11 @@ float luminance(float3 color) {
     return dot(color,float3(.2126,.7152,.0722));
 }
 
+float3 finishGlass(float3 c,GlassStyle style) {
+    c=lerp(luminance(c).xxx,c,lerp(.48,1.52,style.finish.x*.5));
+    return lerp(c,style.tint.rgb,style.tint.w);
+}
+
 // Sample the strip independently of the size and mip chain of the popup.
 float3 stripTap(float2 pixel) {
     pixel.y=clamp(pixel.y,.5,floor(28*scale+.5)-.5);
@@ -40,66 +60,67 @@ float3 stripTap(float2 pixel) {
 
 // The glass has a clear rolled perimeter and a shallow concave inner face.
 // Fold the reflected environment back through the bevel, independently of text diffusion.
-float3 panelGlass(float2 pixel,float2 n,float depth) {
+float3 panelGlass(float2 pixel,float2 n,float depth,float4 shape,float darkInk) {
     float growth=saturate(max(opened,trayProgress));
-    float2 halfPanel=trayProgress>0 ? float2(132,trayHeight*.5):float2(160,162);
-    float2 radius=halfPanel*panel.zw;
-    float2 center=panel.xy+radius;
-    float2 local=pixel/scale-center;
+    float2 radius=shape.zw*panel.zw;
+    float2 local=pixel/scale-panel.xy-shape.xy*panel.zw;
     float2 st=local/max(radius,1);
-    float2 light=clamp((pointer/scale-center)/max(radius,1),-1.6,1.6);
-    float thickness=min(lerp(5,22,growth),min(radius.x,radius.y)*.65);
+    float blurOffset=(glassStyle.optics.x-.5)*3.5;
+    float thickness=min(lerp(5,22,growth)*glassStyle.optics.z,min(radius.x,radius.y)*.65);
     float t=saturate(1-depth/max(1,thickness));
     float bevel=t*t;
     float lip=exp(-depth*.25);
     float2 ray=n*scale;
-    float2 uv=pixel-scale*(local*.056+light*1.1)-ray*thickness*(1.92*bevel-.51*lip);
+    float2 uv=pixel-(scale*local*.046+ray*thickness*(1.92*bevel-.51*lip))*glassStyle.optics.y;
     float2 coord=uv/resolution;
     float lod=log2(scale);
-    float3 spread=desktop.SampleLevel(linearClamp,coord,lod+4.15).rgb;
-    float3 nearColor=desktop.SampleLevel(linearClamp,coord,lod+1.65).rgb;
+    float3 spread=desktop.SampleLevel(linearClamp,coord,lod+4.15+blurOffset).rgb;
+    float3 nearColor=desktop.SampleLevel(linearClamp,coord,lod+1.65+blurOffset).rgb;
     float3 fine=background(uv);
     // Preserve continuous colour and diffuse fine strokes independently of the rim.
-    float3 mid=desktop.SampleLevel(linearClamp,coord,lod+2.94).rgb;
+    float3 mid=desktop.SampleLevel(linearClamp,coord,lod+2.94+blurOffset).rgb;
     float detail=abs(luminance(nearColor-mid));
+    float lowContrast=lerp(luminance(mid),1-luminance(mid),darkInk);
     float3 c=lerp(mid,spread,.33*growth)+(nearColor-mid)*(.55/(1+40*detail));
+    float3 diffuse=desktop.SampleLevel(linearClamp,coord,lod+5.5).rgb;
+    float improvement=(luminance(diffuse)-luminance(c))*(2*darkInk-1);
+    float scatter=smoothstep(.38,.93,lowContrast)*smoothstep(0,.27,improvement);
+    c=lerp(c,diffuse,.72*scatter*growth);
     float3 side=desktop.SampleLevel(linearClamp,(pixel+ray*(7+11*t))/resolution,lod+1.4).rgb;
     float3 refracted=lerp(nearColor,fine,.31-.23*detail);
     refracted.r=lerp(refracted.r,desktop.SampleLevel(linearClamp,(uv-ray*1.35)/resolution,lod+1).r,.34);
     refracted.b=lerp(refracted.b,desktop.SampleLevel(linearClamp,(uv+ray*1.35)/resolution,lod+1).b,.34);
-    float3 rail=lerp(refracted,side,saturate(lip*.92));
-    float l=luminance(c);
-    // Keep contrast for a single ink colour across each surface.
-    float3 dark=c*(1.-.56*smoothstep(.21,.96,l))+.012;
-    float3 bright=1-(1-c)*(.98-.57*smoothstep(.18,.93,1-l));
-    c=lerp(dark,bright,lightCard);
-    c=lerp(c,rail,saturate(.92*bevel+.18*t));
-    c=lerp(luminance(c).xxx,c,1.16);
+    float3 rail=lerp(nearColor,lerp(refracted,side,saturate(lip*.92)),saturate(glassStyle.optics.y));
+    c=lerp(c,rail,saturate(.91*bevel+.13*t));
+    c=lerp(luminance(c).xxx,c,1.09);
     float2 delta=(pointer-pixel)/scale;
-    float glow=exp(-dot(delta,delta)/5700);
-    float2 sun=normalize(float2(-.64,-.83)+light*.23);
+    float distance2=dot(delta,delta);
+    float glow=cursorLight*exp(-distance2/5700)*(1-smoothstep(90*90,145*145,distance2));
+    float2 sun=normalize(float2(-.64,-.83));
     float angle=dot(n,sun);
     float key=pow(saturate(angle),5)+.84*pow(saturate(-angle),8);
-    float band=st.x*.74+st.y*.43-light.x*.13-light.y*.06;
+    float band=st.x*.74+st.y*.43;
     float wash=exp(-pow(abs(band+.67)*3.3,2))+.48*exp(-pow(abs(band-.94)*5,2));
     float rim=exp(-depth*1.6);
-    float inner=exp(-pow(abs(depth-2.1)*.84,2));
     float caustic=exp(-pow(abs(depth-5.8)*.39,2));
-    float shine=.018*wash+.016*glow+(.022+.14*key)*bevel;
+    float shine=.026*glow+(.022+.14*key+.085*glow)*bevel;
     shine+=(.29+.78*key+.50*wash+.23*glow)*rim;
     shine+=caustic*(.012+.117*key+.048*wash);
-    c*=1-(.07+.14*l)*bevel-(.11+.08*l)*inner*(1-.65*key);
-    c+=float3(.013,.019,.027)*(1-l)+(.024+.05*wash)*lip;
-    return lerp(c,1,saturate(shine));
+    // On bright, featureless backgrounds a small spectral shift defines the lit edge.
+    float clear=smoothstep(.78,.97,luminance(c))*(1-saturate(6*detail));
+    float3 tint=lerp(float3(.025,.046,.065),float3(.075,.035,.006),saturate(.5+.5*angle));
+    c-=tint*clear*exp(-abs(depth-1.6)*.68)*(.5+.5*key);
+    c+=(.014+.036*wash)*lip;
+    return finishGlass(lerp(c,1,saturate(shine*glassStyle.optics.w)),glassStyle);
 }
 
 float3 glassColor(float2 pixel,float2 normal,float depth,bool strip) {
-    if(topBar>0 && !strip) return panelGlass(pixel,normal,depth);
-    float thickness=strip ? 9.5 : 16;
+    float4 optics=strip ? stripStyle.optics : glassStyle.optics;
+    float thickness=(strip ? 9.5 : 16)*optics.z;
     float t=saturate(1-depth/thickness);
     float bend=t*t*(1.55-.55*t);
     float2 ray=normal*scale;
-    float2 uv=pixel-ray*bend*thickness*(strip?1.26:1.28);
+    float2 uv=pixel-ray*bend*thickness*(strip?1.26:1.28)*optics.y;
     float2 dx=float2(1,0)*scale,dy=dx.yx;
     float3 c,ambient;
     float detail;
@@ -107,12 +128,12 @@ float3 glassColor(float2 pixel,float2 normal,float depth,bool strip) {
         c=stripTap(uv);
         float3 scatter=c*2;
         [unroll] for(int i=1;i<=5;i++) {
-            float2 u=float2(1.65*i,1.36*(6-i))*scale;
+            float2 u=float2(1.65*i,1.36*(6-i))*scale*(.8+1.67*optics.x);
             scatter+=stripTap(uv+u)+stripTap(uv-u)+stripTap(uv+u*float2(1,-1))+stripTap(uv-u*float2(1,-1));
         }
         ambient=scatter/22;
         detail=saturate(3*abs(luminance(c-ambient)));
-        c=lerp(c,ambient,saturate(.11+matte*(.79+.16*detail)));
+        c=lerp(c,ambient,saturate(.91*optics.x+contactBlur*(.79+.16*detail)));
         c*=1-matte*.235;
     } else {
         float3 a=background(uv-7*dx), b=background(uv+7*dx);
@@ -120,7 +141,10 @@ float3 glassColor(float2 pixel,float2 normal,float depth,bool strip) {
         ambient=(a+b+e+f)*.25;
         detail=saturate(1.65*(abs(luminance(a-b))+abs(luminance(e-f))));
         c=(4*background(uv)+background(uv+dx)+background(uv-dx)+background(uv+dy)+background(uv-dy))*.125;
-        c=lerp(c,ambient,.08+.26*detail);
+        c=lerp(c,ambient,(.08+.26*detail)*saturate(optics.x/.12));
+        float blur=saturate((optics.x-.12)/.65);
+        float3 soft=desktop.SampleLevel(linearClamp,uv/resolution,log2(scale)+1.4+4*optics.x).rgb;
+        c=lerp(c,soft,sqrt(blur));
         c*=1-.09*smoothstep(.45,1,luminance(c));
         float fringeLod=0;
         c.r+=.18*bend*(desktop.SampleLevel(linearClamp,(uv-.8*ray)/resolution,fringeLod).r-c.r);
@@ -130,22 +154,23 @@ float3 glassColor(float2 pixel,float2 normal,float depth,bool strip) {
     c=lerp(luminance(c).xxx,c,strip?1.03:1.13);
     c+=float3(.025,.034,.045)*(1-lightness)*(strip?.42:1);
     float2 delta=(pointer-pixel)/scale;
-    float glow=exp(-dot(delta,delta)/(strip?3400:8700));
+    float glow=cursorLight*exp(-dot(delta,delta)/(strip?3400:8700));
     float spec=dot(normal,float2(-.49,-.872));
     float key=pow(saturate(spec),5)+.78*pow(saturate(-spec),8);
     float facing=saturate(dot(normal,delta)/max(1,length(delta)));
     float rim=exp(-depth*1.32);
     float focus=exp(-pow(abs(depth-thickness*.235)*5.8/thickness,2));
     float strength=strip?.81:1;
-    c*=1-strength*(.085+.21*lightness)*bend;
-    c+=strength*(.016+.088*key+.049*glow)*focus;
+    c*=1-strength*(strip?.045:(.085+.21*lightness))*bend;
+    c+=strength*optics.w*(.016+.088*key+.049*glow)*focus;
     float reflection=(.18+.65*key+.24*glow)*rim+(.064*key+.16*glow*facing)*bend;
     if(strip) {
-        float shimmer=sin(pixel.x/(scale*102)+.14*sin(pointer.x/(scale*145)));
+        float shimmer=sin(pixel.x/(scale*102));
         reflection+=rim*(.12+.09*shimmer)+.046*focus;
-        c*=1-.17*exp(-abs(depth-1.6)*1.5);
+        c*=1-.03*exp(-abs(depth-1.6)*1.5);
     }
-    return lerp(c,float3(.97,.985,1),saturate(strength*reflection))+glow*.014*strength;
+    c=lerp(c,float3(.97,.985,1),saturate(strength*reflection*optics.w))+glow*.014*strength;
+    return strip ? finishGlass(c,stripStyle):finishGlass(c,glassStyle);
 }
 
 float4 iconAt(float2 uv, uint slot, float lod) {
@@ -155,8 +180,8 @@ float4 iconAt(float2 uv, uint slot, float lod) {
 }
 
 float3 drawItem(float3 color,float2 p,uint slot) {
-    float hover = items[slot].x;
-    float size = 48+10*hover;
+    float hover = items[slot].x*dockZoom;
+    float size = min(iconSize+10*hover,60.);
     float2 uv = (p+float2(0,2+3.3*hover))/size+.5;
     float lod = max(0,log2(256*items[slot].z/(size*scale))-.26);
     float4 icon = iconAt(uv,slot,lod);
@@ -169,7 +194,7 @@ float3 drawItem(float3 color,float2 p,uint slot) {
         float3 under = background(center-float2(0,7)*scale);
         float dotColor = luminance(under)>.65 ? .13 : 1;
         color = lerp(color,1-dotColor,.2*saturate(.5+(3.1-dist)*scale));
-        color = lerp(color,dotColor,saturate(.5+(2.32-dist)*scale));
+        color = lerp(color,items[slot].y>1 ? accentColor:dotColor.xxx,saturate(.5+(2.32-dist)*scale));
     }
     return color;
 }
@@ -179,20 +204,13 @@ float roundedBox(float2 p,float2 halfSize,float radius) {
     return length(max(q,0))+min(max(q.x,q.y),0)-radius;
 }
 
-// One material pass. Internal surfaces borrow their parent's light and
-// only bend the image in a narrow bevel or under the active thumb.
-float3 inset(float3 base,float2 pixel,float2 local,float2 halfSize,float radius,float key) {
-    float hover=hovered==key ? 1 : 0;
-    float down=pressed==key ? 1 : 0;
-    float d=roundedBox(local,halfSize+hover*.55-down*1.35,radius);
-    if (d>2) return base;
-    float2 dir=local/max(1,length(local));
-    float bevel=exp(-abs(d)*.7);
-    float3 reflected=desktop.SampleLevel(linearClamp,(pixel-dir*bevel*scale*3)/resolution,log2(scale)+1.85).rgb;
-    float3 c=lerp(base,reflected,bevel*.075);
-    c=lerp(c,1-lightCard,.095+hover*.056+down*.055);
-    c+=bevel*(.036-.10*local.y/halfSize.y);
-    return lerp(base,c,saturate(.5-d*scale));
+// Flat controls share the panel's contrast, without a second glass edge or backdrop.
+float3 flatButton(float3 base,float2 v,float2 size,float response,float3 color,float strength) {
+    float2 extent=size+response*1.8;
+    float d=roundedBox(v,extent,extent.y);
+    float amount=saturate(strength+.13*abs(response));
+    color*=1+.09*response;
+    return lerp(base,color,amount*saturate(.5-d*scale));
 }
 
 // The small controls use the same bend and specular response as the tray lens.
@@ -252,46 +270,44 @@ float3 thumb(float3 base,float2 pixel,float2 q,float x,float grip,float velocity
     return lerp(flat,c,smoothstep(-.74,.74,-d*scale));
 }
 
-float3 controls(float3 c,float2 pixel,float2 p) {
-    float ink=1-lightCard;
-    float3 accent=lerp(float3(.14,.66,1),float3(.015,.39,.98),lightCard);
-    if(p.y<43) {
-        c=inset(c,pixel,p-float2(287.5,24),float2(15,15),15,10);
-    }else if(p.y<108) {
-        bool right=p.x>=160;
-        float2 local=p-float2(right?235:85,74);
-        float enabled=right?bluetooth:wifi;
-        float key=right?2:1;
-        c=inset(c,pixel,local,float2(71,28),26,key);
-        float2 v=local+float2(45,0);
-        float halo=exp(-dot(v,v)/1750);
-        c=lerp(c,accent,.19*enabled*halo);
-        float radius=18+(hovered==key?1:0)-(pressed==key?2:0);
-        float d=length(v)-radius;
-        float3 disk=lerp(lerp(c,ink,.12),float3(.015,.41,.985),enabled);
-        disk+=.11*exp(-abs(d)*1.1)-v.y*.002;
-        c=lerp(c,disk,saturate(.5-d*scale));
-    }else if(p.y<201) {
-        bool sun=p.y>=158;
+float3 controls(float3 c,float2 pixel,float2 p,float darkInk) {
+    float ink=1-darkInk;
+    float3 accent=lerp(lerp(accentColor,1,.32),accentColor,darkInk);
+    float3 neutral=lerp(float3(.39,.46,.59),float3(.14,.21,.34),darkInk);
+    if(p.y<85) {
+        if(p.x>252) return lerp(c,accent,.19*abs(media.w));
+        bool right=p.x>=117;
+        float on=saturate(right?bluetooth:wifi);
+        float response=right?networkButtons.y:networkButtons.x;
+        float2 v=p-float2(right?141:31,40);
+        float3 disk=lerp(neutral,accentColor,on);
+        float radius=18.5+2.2*sin(3.141593*on);
+        return flatButton(c,v,radius.xx,response,disk,lerp(.42,1,on));
+    }
+    if(p.y<183) {
+        bool sun=p.y>=139;
         float value=sun ? brightness:sound;
-        float2 q=p-float2(158,sun?180:136);
+        float2 q=p-float2(158,sun?161:117);
+        float feedback=sun?levels.y:levels.x;
         if(value<0 || (!sun && audioAvailable==0))
-            return inset(c,pixel,q+float2(-2,0),float2(144,18),18,sun?4:3);
+            return flatButton(c,q-float2(2,0),float2(143,17),feedback,neutral,.2);
+        if(!sun) c=flatButton(c,q+float2(126,0),float2(15,15),feedback,accent,.04);
         float active=sun?brightnessDrag:soundDrag;
         float speed=sun?brightnessStretch:soundStretch;
         float3 fill=lerp(accent,ink,!sun && muted>0?.55:0);
-        float3 empty=lerp(c,ink,.22);
+        float3 empty=lerp(c,ink,.25);
         return thumb(c,pixel,q,(value-.5)*trackWidth,active,speed,false,fill,empty);
-    }else if(p.y<243 && micAvailable>0){
-        float3 track=lerp(lerp(c,ink,.23),float3(.05,.76,.35),saturate(mic));
-        return thumb(c,pixel,p-float2(274,222),24*mic-12,micPress,micMotion,true,track,track);
-    }else if(p.y>=243 && p.y<284){
-        c=inset(c,pixel,p-float2(160,263),float2(144,18),18,6);
-    }else if(p.y>=284){
-        float offset=clamp(round((p.x-160)/56),-1,1);
-        c=inset(c,pixel,p-float2(160+offset*56,301),float2(19,16),16,8+offset);
     }
-    return c;
+    if(p.y<237){
+        if(micAvailable==0) return flatButton(c,p-float2(160,205),float2(143,17),levels.z,neutral,.2);
+        float3 track=lerp(lerp(c,ink,.23),micColor,saturate(mic));
+        return thumb(c,pixel,p-float2(274,205),24*mic-12,micPress,micMotion,true,track,track);
+    }
+    if(p.y<280) return flatButton(c,p-float2(160,262),float2(143,16),levels.w,accent,0);
+    int slot=clamp((int)round((p.x-160)/62)+1,0,2);
+    bool play=slot==1;
+    return flatButton(c,p-float2(98+62*slot,298),float2(play?24:19,16),media[slot],
+                      play?accentColor:neutral,play?1:.42);
 }
 
 // Stretch along the direction of travel while compressing across it.
@@ -302,7 +318,7 @@ float dropDistance(float2 v,float2 axis,float stretch,float z,float press) {
     q.y*=1+.17*press;
     float along=dot(q,axis);
     q=q*stretch+axis*along*(1/stretch-stretch);
-    float size=lerp(9,calendar>0 ? 15.5:18,z)*(1+.036*press);
+    float size=lerp(9,calendar>0 ? 15.5:18,z)*selector.x*(1+.036*press);
     return roundedBox(q,size.xx,size*(calendar>0 ? 1.:.79));
 }
 
@@ -311,20 +327,38 @@ float4 overlay(float2 local,float level) {
     return content.SampleLevel(linearClamp,local/size,level);
 }
 
-float3 popupColor(float3 base,float2 pixel,float2 local,float opacity) {
+// The text colour belongs to its group. Only the narrow surround follows local contrast.
+float3 compositeLabel(float3 base,float2 local,float level,float darkInk,float opacity) {
+    float4 label=overlay(local,level);
+    float l=luminance(base);
+    float need=smoothstep(.35,.85,lerp(l,1-l,darkInk));
+    if(need>0 && label.a<1) {
+        float4 edge=overlay(local,level+1.22+log2(scale));
+        float matching=lerp(luminance(edge.rgb),edge.a-luminance(edge.rgb),darkInk);
+        float halo=saturate(matching*3.1)*need;
+        base=lerp(base,darkInk,halo*.8*opacity);
+    }
+    return base*(1-label.a*opacity)+label.rgb*opacity;
+}
+
+float3 popupColor(float3 base,float2 pixel,float2 local,float opacity,float darkInk) {
     bool tray=trayProgress>0;
-    float lod=log2((tray || calendar>0 ? max(2.,scale)/scale:1.)/min(panel.z,panel.w));
-    if(!tray && calendar==0) base=lerp(base,controls(base,pixel,local),opacity);
-    float4 label=overlay(local,lod);
-    float3 c=base*(1-label.a*opacity)+label.rgb*opacity;
+    float density=scale*popupScale;
+    float lod=log2((tray || calendar>0 ? max(2.,density):density)/(scale*min(panel.z,panel.w)));
+    if(!tray && calendar==0) base=lerp(base,controls(base,pixel,local,darkInk),opacity);
+    if(!tray && calendar==0 && local.y<82 && local.x>252) {
+        float2 center=islands[1].xy;
+        local=center+(local-center)/(1+.12*media.w);
+    }
+    float3 c=compositeLabel(base,local,lod,darkInk,opacity);
     float z=saturate(lens.z)*opacity;
     if((!tray && calendar==0) || z<.002) return c;
     float lag=length(wake.xy);
     float2 axis=lag>.001 ? wake.xy/lag : float2(1,0);
-    float stretch=1+.49*lag/(lag+14);
+    float stretch=1+.49*selector.z*lag/(lag+14);
     float press=lens.w;
-    float2 v=local-lens.xy+axis*min(5.,lag*.17);
-    if(any(abs(v)>39)) return c;
+    float2 v=local-lens.xy+axis*min(5.,lag*.17*selector.z);
+    if(any(abs(v)>50)) return c;
     float d=dropDistance(v,axis,stretch,z,press);
     if(d>7) return c;
     float2 gradient=float2(dropDistance(v+float2(.18,0),axis,stretch,z,press),
@@ -336,11 +370,10 @@ float3 popupColor(float3 base,float2 pixel,float2 local,float opacity) {
     float bevel=exp(-abs(d)*.46);
     float rim=exp(-abs(d)*1.45);
     float2 light=clamp(wake.zw,-24.,24.);
-    float2 refractOffset=(v*(.12+.052*press)+n*(3.25*bevel)+light*.023)*z;
-    float4 enlarged=overlay(local-refractOffset,lod-.22);
+    float2 refractOffset=(v*(.12+.052*press)*selector.y+n*(3.25*bevel)+light*.023)*z;
     float3 under=lerp(base,background(pixel-refractOffset*scale),.10+.16*bevel);
     if(calendar>0) under=lerp(under,1-lightCard,.105);
-    float3 drop=under*(1-enlarged.a)+enlarged.rgb;
+    float3 drop=compositeLabel(under,local-refractOffset,lod-.22,darkInk,1);
     float2 sun=normalize(float2(-.52,-.85)+light*.018);
     float align=dot(n,sun);
     float spec=pow(saturate(align),5)+.8*pow(saturate(-align),7);
@@ -348,9 +381,22 @@ float3 popupColor(float3 base,float2 pixel,float2 local,float opacity) {
     float glow=exp(-dot(delta,delta)*.004);
     float shine=.022+glow*(.082+.13*press)+bevel*.13*spec+rim*(.24+.88*spec);
     drop*=1-bevel*(.31-.20*spec);
-    drop=lerp(drop,1,saturate(shine));
+    drop=lerp(drop,1,saturate(shine*selector.w));
     c*=1-z*(.14+.09*luminance(c))*exp(-abs(d-1.6)*.62);
     return lerp(c,drop,coverage);
+}
+
+// Signed distance and outward normal in logical pixels.
+float3 surface(float2 local,float4 shape,float roundness) {
+    float2 extent=shape.zw*panel.zw;
+    float2 rel=(local-shape.xy)*panel.zw;
+    float r=min(min(extent.x,extent.y),roundness);
+    float2 edge=abs(rel)-extent+r;
+    float2 outward=max(0,edge);
+    float dist=length(outward);
+    float2 n=dist>.001 ? sign(rel)*outward/dist :
+        (edge.x>edge.y ? float2(sign(rel.x),0) : float2(0,sign(rel.y)));
+    return float3(n,dist+min(max(edge.x,edge.y),0)-r);
 }
 
 [numthreads(8,8,1)]
@@ -365,6 +411,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     float2 normal = radius>.001 ? sign(p)*corner/radius : float2(0,sign(p.y));
     float2 local=0;
     float growth=1;
+    float4 shape=0;
+    float darkInk=lightCard;
     if (topBar>0) {
         float2 pos=pixel/scale;
         // The fixed strip never shares geometry with either popup.
@@ -373,7 +421,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             float2 offset=pos-float2(resolution.x/scale-24,14);
             float button=1-smoothstep(0,1,roundedBox(offset,float2(15,11),10));
             strip=lerp(strip,1-strip,button*hot*.14);
-            float clock=roundedBox(pos-float2(resolution.x/scale*.5,14),float2(30,11),11);
+            float clock=roundedBox(pos-float2(resolution.x/scale*.5,14),float2(clockRadius,11),11);
             strip=lerp(strip,1-strip,clockHot*.17*saturate(.5-clock*scale));
             uint3 rgb=round(saturate(strip)*255);
             outputPixels[id.y*(uint)resolution.x+id.x]=0xff000000|(rgb.r<<16)|(rgb.g<<8)|rgb.b;
@@ -384,15 +432,27 @@ void main(uint3 id : SV_DispatchThreadID) {
         if(growth<=0) {outputPixels[index]=0;return;}
         local=(pos-panel.xy)/panel.zw;
         float2 size=trayProgress>0 ? float2(264,trayHeight) : float2(320,324);
-        float2 halfExtent=size*.5*panel.zw;
-        float2 rel=pos-panel.xy-halfExtent;
-        float r=min(min(halfExtent.x,halfExtent.y),lerp(54,trayProgress>0?28:32,smoothstep(.38,1,growth)));
-        float2 edge=abs(rel)-halfExtent+r;
-        float2 outward=max(0,edge);
-        float dist=length(outward);
-        d=dist+min(max(edge.x,edge.y),0)-r;
-        normal=dist>.001 ? sign(rel)*outward/dist :
-            (edge.x>edge.y ? float2(sign(rel.x),0) : float2(0,sign(rel.y)));
+        if(any(abs(pos-panel.xy-size*panel.zw*.5)>size*panel.zw*.5+40)) {outputPixels[index]=0;return;}
+        shape=size.xyxy*.5;
+        float roundness=lerp(54,(trayProgress>0?28:32)*popupScale,smoothstep(.38,1,growth));
+        float3 field=surface(local,shape,roundness);
+        if(trayProgress==0 && calendar==0){
+            // The groups separate at the end of the opening spring.
+            float join=max(.001,38*(1-smoothstep(.52,.96,growth)));
+            shape=islands[0];
+            field=surface(local,shape,32*popupScale);
+            darkInk=islandLight.x;
+            [unroll] for(int i=1;i<4;i++){
+                float3 next=surface(local,islands[i],32*popupScale);
+                float blend=saturate(.5+.5*(field.z-next.z)/join);
+                field=lerp(field,next,blend);
+                field.z-=join*blend*(1-blend);
+                shape=lerp(shape,islands[i],blend);
+                darkInk=lerp(darkInk,islandLight[i],blend);
+            }
+        }
+        d=field.z;
+        normal=field.xy;
         // Blend the expanding glass with a bead anchored under the invoking button.
         // Pull the bead back through the fixed strip as the sheet separates.
         if(growth<1 && pos.y<80) {
@@ -410,7 +470,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             normal=gradient/max(.001,length(gradient));
         }
         if(trayProgress>=.98 && local.y>trayHeight+5 && local.y<trayHeight+40 && local.x>=0 && local.x<264) {
-            float4 tip=overlay(float2(local.x,184+local.y-trayHeight),log2(max(scale,2.)/scale));
+            float4 tip=overlay(float2(local.x,184+local.y-trayHeight),log2(max(scale*popupScale,2.)/(scale*popupScale)));
             if(tip.a>0){
                 uint4 t=round(saturate(tip)*255);
                 outputPixels[index]=(t.a<<24)|(t.r<<16)|(t.g<<8)|t.b;
@@ -426,13 +486,18 @@ void main(uint3 id : SV_DispatchThreadID) {
         float lum=luminance(background(pixel));
         float distance=max(0,d);
         float reach=topBar>0?18:10;
-        shadow=(.21+.18*lum+.10*normal.y)*exp(-distance*(topBar>0?.19:.29))*(1-smoothstep(reach*.55,reach,d));
+        if(topBar>0) {
+            float detail=abs(lum-luminance(desktop.SampleLevel(linearClamp,pixel/resolution,log2(scale)+3.6).rgb));
+            shadow=(.061+.029*normal.y+.07*saturate(4*detail))*exp(-distance*.205);
+        } else shadow=(.21+.18*lum+.10*normal.y)*exp(-distance*.29);
+        shadow*=glassStyle.finish.y*(1-smoothstep(reach*.55,reach,d));
     }
     float3 color=0;
     if(coverage>0) {
-        color=glassColor(pixel,normal,max(0,-d),false);
+        color=topBar>0 ? panelGlass(pixel,normal,max(0,-d),shape,darkInk) :
+                         glassColor(pixel,normal,max(0,-d),false);
         if(topBar>0) {
-            color=popupColor(color,pixel,local,smoothstep(.43,.88,growth));
+            color=popupColor(color,pixel,local,smoothstep(.43,.88,growth),darkInk);
         } else if (count>0) {
             uint slot = min(count-1,(uint)max(0,floor((pixel.x-22*scale)/pitch)));
             float x = (pixel.x-22*scale-(slot+.5)*pitch)/scale;

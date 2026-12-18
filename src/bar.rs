@@ -26,17 +26,21 @@ impl Hit {
     fn anchor(self) -> f32 {
         self.button() - if self.battery { 176. } else { 136. }
     }
-    fn left(self) -> f32 {
-        (self.anchor() - 132.).min(self.width - 274.)
+    fn left(self, z: f32) -> f32 {
+        (self.anchor() - 132. * z)
+            .min(self.width - 10. - 264. * z)
+            .max(10.)
     }
-    fn card(self) -> f32 {
-        self.width - 330.
+    fn clock_radius(self) -> f32 {
+        let prefs = settings::current();
+        (if prefs.clock_seconds == 1 { 40. } else { 30. })
+            + (prefs.clock_size as f32 - 14.).max(0.) * 2.
     }
     fn indicator(self, x: f32, y: f32) -> usize {
         if !(0. ..BAR as f32).contains(&y) {
             return 0;
         }
-        if (x - self.width * 0.5).abs() <= 32. {
+        if (x - self.width * 0.5).abs() <= self.clock_radius() + 2. {
             return CLOCK;
         }
         let d = self.button() - x;
@@ -62,14 +66,27 @@ impl Hit {
             0
         }
     }
+    fn highlight(self, id: usize) -> (f32, f32) {
+        let b = self.button();
+        match id {
+            CLOCK => (self.width * 0.5, self.clock_radius()),
+            1 => (b, 17.),
+            2 => (b - 34., 13.),
+            3 => (b - 64., 13.),
+            4 => (b - 99., 19.),
+            5 => (b - 139., 19.),
+            6..=14 => (self.anchor() - (id - 6) as f32 * 26., 12.),
+            _ => (0., 0.),
+        }
+    }
     // The mask, optics and input all use this same transform.
-    fn transform(self, tray: bool, t: f32) -> [f32; 4] {
+    fn transform(self, tray: bool, t: f32, z: f32) -> [f32; 4] {
         let (origin, left) = if tray {
-            (self.anchor(), self.left())
+            (self.anchor(), self.left(z))
         } else if self.calendar {
-            (self.width * 0.5, self.width * 0.5 - 160.)
+            (self.width * 0.5, self.width * 0.5 - 160. * z)
         } else {
-            (self.button(), self.card())
+            (self.button(), self.width - 10. - 320. * z)
         };
         // The droplet extends down first, then spreads out and detaches.
         let sx = 0.07 + 0.93 * t * (0.60 + 0.40 * t);
@@ -77,8 +94,8 @@ impl Hit {
         [
             origin + (left - origin) * sx,
             BAR as f32 + (CARD - BAR as f32) * t * t * (3. - 2. * t),
-            sx,
-            sy,
+            sx * z,
+            sy * z,
         ]
     }
     fn local(self, x: f32, y: f32) -> (f32, f32) {
@@ -91,11 +108,43 @@ impl Hit {
     }
     fn in_card(self, x: f32, y: f32) -> bool {
         let (x, y) = self.local(x, y);
-        self.controls && (0. ..320.).contains(&x) && (0. ..324.).contains(&y)
+        self.controls
+            && if self.calendar {
+                (0. ..320.).contains(&x) && (0. ..324.).contains(&y)
+            } else {
+                island(x, y).is_some()
+            }
     }
     pub fn accept(self, x: f32, y: f32) -> bool {
         let (x, y) = (x / self.s, y / self.s);
         self.indicator(x, y) > 0 || self.in_card(x, y) || self.in_tray(x, y)
+    }
+}
+#[test]
+fn scaled_popups_match_input_at_different_dpi() {
+    for z in [0.85, 1., 1.25] {
+        for s in [1., 1.25, 1.5, 2.] {
+            let mut h = Hit {
+                width: 1280.,
+                s,
+                height: 184.,
+                tray: true,
+                ..Default::default()
+            };
+            h.panel = h.transform(true, 1., z);
+            assert!(h.accept((h.left(z) + 244. * z) * s, (CARD + 164. * z) * s));
+            assert!(!h.accept((h.left(z) - 1.) * s, (CARD + 164. * z) * s));
+            h.tray = false;
+            h.controls = true;
+            h.panel = h.transform(false, 1., z);
+            let x = (h.width - 10. - 160. * z) * s;
+            assert!(h.accept(x, (CARD + 117. * z) * s));
+            assert!(!h.accept(x, (CARD + 85. * z) * s));
+            h.calendar = true;
+            h.panel = h.transform(false, 1., z);
+            assert!(h.accept(h.width * s / 2., (CARD + 316. * z) * s));
+            assert!(!h.accept(h.width * s / 2., (CARD + 325. * z) * s));
+        }
     }
 }
 #[test]
@@ -115,7 +164,7 @@ fn fixed_strip() {
             controls: true,
             ..h
         };
-        calendar.panel = calendar.transform(false, 1.);
+        calendar.panel = calendar.transform(false, 1., 1.);
         assert_eq!(calendar.local(h.width * 0.5, CARD), (160., 0.));
         assert!(calendar.accept(960., (CARD + 93.) * s));
         assert_eq!(h.indicator(h.anchor() - 26., 14.), 7);
@@ -136,7 +185,7 @@ fn panel_motion_keeps_input_aligned_and_settles() {
         for i in 0..100 {
             progress.popup(i < 48, rate, 0.01);
             peak = peak.max(progress.v);
-            h.panel = h.transform(tray, progress.v);
+            h.panel = h.transform(tray, progress.v, if tray { 1.25 } else { 0.85 });
             let [x, y, sx, sy] = h.panel;
             assert!(y >= BAR as f32 && sx > 0. && sy > 0.);
             let (a, b) = h.local(x + 112. * sx, y + 32. * sy);
@@ -147,36 +196,59 @@ fn panel_motion_keeps_input_aligned_and_settles() {
         assert_eq!(progress.speed, 0.);
     }
 }
+fn island(x: f32, y: f32) -> Option<usize> {
+    ISLANDS.iter().position(|&[cx, cy, w, h]| {
+        let r = 32_f32.min(h);
+        let dx = ((x - cx).abs() - w + r).max(0.);
+        let dy = ((y - cy).abs() - h + r).max(0.);
+        dx * dx + dy * dy <= r * r
+    })
+}
 fn control(x: f32, y: f32) -> usize {
-    if !(12. ..=308.).contains(&x) || y < 0. {
-        return 0;
-    }
-    if y < 42. {
-        return if x > 263. { 10 } else { 0 };
-    }
-    if y <= 103. {
-        return if x < 160. { 1 } else { 2 };
-    }
-    if (115. ..158.).contains(&y) {
-        return 3;
-    }
-    if (158. ..201.).contains(&y) {
-        return 4;
-    }
-    if (203. ..242.).contains(&y) {
-        return 5;
-    }
-    if (245. ..=281.).contains(&y) {
-        return 6;
-    }
-    if (284. ..=318.).contains(&y) {
-        for i in 0..3 {
-            if (x - 104. - i as f32 * 56.).abs() < 24. {
-                return 7 + i;
+    match island(x, y) {
+        Some(0) => {
+            if x < 117. {
+                1
+            } else {
+                2
             }
         }
+        Some(1) => 10,
+        Some(2) => {
+            if y < 139. {
+                3
+            } else if y < 183. {
+                4
+            } else {
+                5
+            }
+        }
+        Some(3) if y < 280. => 6,
+        Some(3) => (0..3)
+            .find(|i| (x - 160. - (*i as f32 - 1.) * 62.).abs() <= 25.)
+            .map_or(0, |i| 7 + i),
+        _ => 0,
     }
-    0
+}
+#[test]
+fn glass_gaps_are_transparent_to_clicks() {
+    for (x, y, key) in [
+        (31., 40., 1),
+        (141., 40., 2),
+        (252., 40., 0),
+        (288., 40., 10),
+        (160., 85., 0),
+        (158., 117., 3),
+        (158., 161., 4),
+        (274., 205., 5),
+        (160., 237., 0),
+        (160., 262., 6),
+        (98., 298., 7),
+        (160., 298., 8),
+        (222., 298., 9),
+    ] {
+        assert_eq!(control(x, y), key);
+    }
 }
 pub struct Bar {
     ui: Ui,
@@ -187,6 +259,10 @@ pub struct Bar {
     requested: usize,
     calendar: Option<calendar::Calendar>,
     clock_hot: Spring,
+    strip: [Contrast; 4],
+    strip_ink: [f32; 4],
+    highlight: (f32, f32),
+    hover: Spring,
     progress: Spring,
     matte: Spring,
     hot: Spring,
@@ -196,6 +272,7 @@ pub struct Bar {
     radio: [Spring; 2],
     grip: [Spring; 3],
     trail: [Spring; 3],
+    feedback: [Spring; 10],
     pressed: usize,
     drag: bool,
     start: f32,
@@ -203,7 +280,7 @@ pub struct Bar {
     switch: Option<f32>,
     target: f32,
     last_down: bool,
-    next: u64,
+    pub(super) next: u64,
     previous: POINT,
 }
 impl Bar {
@@ -221,6 +298,10 @@ impl Bar {
             requested: 0,
             calendar: None,
             clock_hot: Spring::default(),
+            strip: Default::default(),
+            strip_ink: [1.; 4],
+            highlight: (0., 0.),
+            hover: Spring::default(),
             progress: Spring::default(),
             matte: Spring::default(),
             hot: Spring::default(),
@@ -230,6 +311,7 @@ impl Bar {
             radio: Default::default(),
             grip: Default::default(),
             trail: Default::default(),
+            feedback: Default::default(),
             pressed: 0,
             drag: false,
             start: 0.,
@@ -298,7 +380,7 @@ impl Bar {
         let uri = match action {
             1 | 2 => {
                 let i = action - 1;
-                if self.start - (14. + 150. * i as f32) <= 49. && self.hw.toggle(i) {
+                if (self.start - (31. + 110. * i as f32)).abs() <= 24. && self.hw.toggle(i) {
                     return;
                 }
                 if i == 0 {
@@ -386,7 +468,7 @@ impl Bar {
                         self.requested = if self.requested == id { 0 } else { id };
                         self.hw.refresh = 0;
                     }
-                    CLOCK => {}
+                    CLOCK | 1 => {}
                     2 if right => self.hw.choose(h, p),
                     2 => self.hw.mute(false),
                     3 => settings("ms-availablenetworks:"),
@@ -417,6 +499,7 @@ impl Bar {
                 self.pressed = control(lx, ly);
                 self.start = x;
                 if self.pressed > 0 {
+                    self.feedback[self.pressed - 1].speed = -64.;
                     self.drag = match self.pressed {
                         3 => x > 48. && self.hw.output.is_some(),
                         4 => self.hw.bright() >= 0,
@@ -460,9 +543,15 @@ impl Bar {
         let p = &mut self.p;
         let mut moving = false;
         let hover = control(x, y);
-        moving |= p.hovered != hover as f32;
-        p.hovered = hover as _;
-        p.pressed = self.pressed as _;
+        for (i, b) in self.feedback.iter_mut().enumerate() {
+            let target = if self.pressed == i + 1 {
+                -1.
+            } else {
+                flag(hover == i + 1)
+            };
+            moving |= b.elastic(target, 32., dt);
+            p.buttons[i] = b.v * settings::current().button_motion as f32 / 65.;
+        }
         let bright = hw.bright();
         moving |= self
             .level
@@ -480,7 +569,7 @@ impl Bar {
             .mic
             .elastic(self.switch.unwrap_or(flag(hw.mic == Some(true))), 31., dt);
         for i in 0..2 {
-            moving |= self.radio[i].update(flag(hw.on[i] == Some(true)), 28., dt);
+            moving |= self.radio[i].elastic(flag(hw.on[i] == Some(true)), 24., dt);
             moving |= self.grip[i].elastic(
                 if self.drag && self.pressed == 3 + i {
                     1.
@@ -517,7 +606,9 @@ impl Bar {
             (self.mic.v, 32., &mut p.mic_motion),
         ]) {
             moving |= lag.elastic(value, 24., dt);
-            *stretch = ((value - lag.v) * range / 22.).tanh();
+            *stretch = ((value - lag.v) * range / 22.).tanh()
+                * settings::current().thumb_motion as f32
+                / 60.;
         }
         p.wifi = self.radio[0].v;
         p.bluetooth = self.radio[1].v;
@@ -562,7 +653,7 @@ impl Bar {
         };
         let (x, y) = (cursor.x as f32 / s, cursor.y as f32 / s);
         let pressed = down(VK_LBUTTON) || down(VK_RBUTTON);
-        let outside = pressed && !self.last_down;
+        let outside = pressed && !self.last_down && !settings::contains(cursor);
         self.last_down = pressed;
         if !self.drag
             && (down(VK_ESCAPE)
@@ -574,16 +665,29 @@ impl Bar {
             self.tray.open = false
         }
         let mut moving = self.matte.update(flag(matte.unwrap_or_default()), 26., dt);
-        moving |= self.hot.update(
-            flag(hit.indicator(x, y) == 1 || self.requested == 1),
-            35.,
+        let id = hit.indicator(x, y);
+        if id != 0 {
+            let target = hit.highlight(id);
+            if target != self.highlight {
+                self.highlight = target;
+                self.hover = Spring::at(0.35);
+            }
+        }
+        moving |= self.hover.elastic(
+            if id == 0 {
+                0.
+            } else if pressed {
+                0.65
+            } else {
+                1.
+            },
+            38.,
             dt,
         );
-        moving |= self.clock_hot.update(
-            flag(hit.indicator(x, y) == CLOCK || self.requested == CLOCK),
-            35.,
-            dt,
-        );
+        moving |= self.hot.update(flag(self.requested == 1), 35., dt);
+        moving |= self
+            .clock_hot
+            .update(flag(self.requested == CLOCK), 35., dt);
         moving |= self.progress.popup(
             self.requested == current && self.tray.progress.v < 0.08,
             12.5,
@@ -624,14 +728,34 @@ impl Bar {
         let p = &mut self.p;
         p.width = width;
         p.scale = s;
-        p.matte = self.matte.v;
+        let prefs = settings::current();
+        p.matte = self.matte.v * (prefs.contact as f32 / 75.);
+        p.appearance = prefs.appearance(self.matte.v);
+        p.strip = prefs.style(prefs.bar_style);
+        p.selector = prefs.selector();
+        p.accent = settings::color(prefs.center_accent);
+        p.mic_color = settings::color(prefs.mic_accent);
+        p.clock_radius = hit.clock_radius();
         p.hot = self.hot.v;
         p.clock_hot = self.clock_hot.v;
         let tray = self.tray.progress.v > self.progress.v;
         p.open = if tray { 0. } else { self.progress.v };
         p.tray = if tray { self.tray.progress.v } else { 0. };
         p.calendar = flag(hit.calendar && !tray && p.open > 0.);
-        p.panel = hit.transform(tray, p.open.max(p.tray));
+        let (style, size) = if tray {
+            (prefs.tray_style, prefs.tray_size)
+        } else if hit.calendar {
+            (prefs.calendar_style, prefs.calendar_size)
+        } else {
+            (prefs.center_style, prefs.center_size)
+        };
+        let z = (size as f32 / 100.)
+            .min((hit.width - 20.) / 320.)
+            .min((screen().bottom as f32 / s - 64.) / 324.)
+            .max(0.1);
+        p.popup_scale = z;
+        p.glass = prefs.style(style);
+        p.panel = hit.transform(tray, p.open.max(p.tray), z);
         hit.panel = p.panel;
         hit.height = self.tray.height();
         hit.controls = self.requested == current && p.open > 0.92;
@@ -646,24 +770,52 @@ impl Bar {
             p.lens = [0.; 4];
         }
         p.pointer = [cursor.x as f32, cursor.y as f32];
-        p.center = hit.left() + 132.;
+        if (tray && prefs.tray_lens == 0) || (hit.calendar && prefs.calendar_lens == 0) {
+            p.lens = [0.; 4];
+        }
+        p.center = hit.left(z) + 132. * z;
         p.anchor = hit.anchor();
         p.tray_height = hit.height;
         p.height = if p.tray > 0. {
-            (280. * s).ceil()
+            ((56. + 224. * z) * s).ceil()
         } else if p.open > 0. {
-            (388. * s).ceil()
+            ((64. + 324. * z) * s).ceil()
         } else {
             bar_height() as f32
         };
         let frame = g.prepare(&mut self.frame, p, POINT::default(), fresh)?;
+        let b = hit.button();
+        if fresh {
+            // Use the desktop before cursor highlights and the animated clock backdrop.
+            let first = b - if hit.battery { 156. } else { 115. };
+            let pinned = hit.anchor() - 26. * hit.pins as f32;
+            let groups = [
+                (19., 10.),
+                (
+                    hit.width / 2. - p.clock_radius + 9.,
+                    2. * (p.clock_radius - 9.),
+                ),
+                (first, b + 10. - first),
+                (pinned - 9., hit.anchor() - pinned + 18.),
+            ];
+            let gain = 1. - 0.235 * p.matte;
+            for (i, (x, w)) in groups.into_iter().enumerate() {
+                self.strip_ink[i] = ink(self.strip[i].sample(
+                    &mut frame.dib,
+                    s,
+                    [x, 6., w, 16.],
+                    settings::Prefs::ink(prefs.bar_text),
+                    gain,
+                ));
+            }
+        }
         let ui = &mut self.ui;
         if p.open > 0. || p.tray > 0. {
             g.popup(frame, ui, p, |ui| {
                 if p.tray > 0. {
-                    self.tray.draw_popup(ui, p, now)
+                    self.tray.draw_popup(ui, now, ink(p.light))
                 } else if let Some(date) = &self.calendar {
-                    date.draw(ui, p.light > 0., (lx, ly))
+                    date.draw(ui, ink(p.light))
                 } else {
                     controls(ui, &self.hw, p)
                 }
@@ -671,27 +823,46 @@ impl Bar {
         }
         let d = g.draw(frame, p, None)?;
         ui.begin(d, s)?;
-        let b = hit.button();
+        let k = self.hover.v;
+        if k > 0. {
+            let (cx, w) = self.highlight;
+            let ink = if tone(d, s, cx - w, 4., w * 2., 20.) > 145. {
+                0.
+            } else {
+                1.
+            };
+            let w = w * (0.78 + 0.22 * k);
+            let r = 8. + 3. * k;
+            ui.ink(ink, k * 0.19 * prefs.hover as f32 / 50.);
+            ui.rounded(cx - w, MID - r, 2. * w, 2. * r, r);
+        }
         let time = GetLocalTime();
-        ui.contrast(d, s, 24., MID, 5.);
-        ui.dot(24., MID, 4.);
-        ui.contrast(d, s, hit.width / 2., MID, 21.);
+        let [status, clock, system, tray_ink] = self.strip_ink;
+        ui.ink(status, 1.);
+        if prefs.status_dot == 1 {
+            ui.dot(24., MID, 4.);
+        }
+        ui.ink(clock, 1.);
         ui.label(
-            &format!("{:02}:{:02}", time.wHour, time.wMinute),
-            TITLE,
-            hit.width / 2. - 40.,
+            &if prefs.clock_seconds == 1 {
+                format!("{:02}:{:02}:{:02}", time.wHour, time.wMinute, time.wSecond)
+            } else {
+                format!("{:02}:{:02}", time.wHour, time.wMinute)
+            },
+            text_font(prefs.clock_size),
+            hit.width / 2. - 48.,
             MID,
-            80.,
+            96.,
             false,
         );
-        ui.contrast(d, s, b, MID, 9.);
+        ui.ink(system, 1.);
         for sign in [-1., 1.] {
             let row = MID + sign * 3.8;
             ui.rounded(b - 8., row - 0.85, 16., 1.7, 0.85);
             ui.dot(b - sign * 3.2, row, 2.65)
         }
         let hw = &self.hw;
-        ui.contrast(d, s, b - 34., MID, 9.);
+
         ui.label(
             if hw.output.is_none() || hw.muted || hw.volume < 0.01 {
                 "\u{e74f}"
@@ -700,16 +871,16 @@ impl Bar {
             } else {
                 "\u{e767}"
             },
-            ICON,
+            icon_font(prefs.bar_icon),
             b - 47.,
             MID,
             26.,
             false,
         );
-        ui.contrast(d, s, b - 64., MID, 9.);
+
         ui.label(
             if hw.wireless { "\u{e701}" } else { "\u{e839}" },
-            ICON,
+            icon_font(prefs.bar_icon),
             b - 77.,
             MID,
             26.,
@@ -718,13 +889,13 @@ impl Bar {
         if !hw.online {
             ui.label("×", BODY, b - 61., MID + 3., 15., false)
         }
-        ui.contrast(d, s, b - 99., MID, 15.);
+
         ui.label(&hw.language, BODY, b - 119., MID, 40., false);
         if let Some(v) = hw.battery {
-            ui.contrast(d, s, b - 139., MID, 16.);
             ui.label(&format!("{v}%"), BODY, b - 159., MID, 40., false)
         }
-        self.tray.draw(ui, d, p);
+        ui.ink(tray_ink, 1.);
+        self.tray.draw(ui, p);
         ui.finish(d, p.matte)?;
         if !initial {
             d.present(h, POINT::default())?
@@ -733,36 +904,36 @@ impl Bar {
     }
 }
 unsafe fn controls(ui: &Ui, hw: &Hardware, p: &Layout) {
-    let ink = if p.light > 0. { 0.055 } else { 1. };
-    ui.ink(ink, 1.);
-    ui.label("Центр управления", HEADING, 20., 25., 235., true);
-    ui.label("\u{e713}", ICON, 270., 24., 35., false);
+    let font = icon_font(settings::current().center_icon);
+    let [network, settings, levels, media] = p.island_light.map(ink);
+    ui.ink(settings, 1.);
+    ui.label("\u{e713}", font, 270., 40., 36., false);
     for i in 0..2 {
-        let left = 14. + 150. * i as f32;
-        ui.ink(if hw.on[i] == Some(true) { 1. } else { ink }, 1.);
+        let left = 110. * i as f32;
+        ui.ink(if hw.on[i] == Some(true) { 1. } else { network }, 1.);
         ui.label(
             ["\u{e701}", "\u{e702}"][i],
-            ICON,
-            left + 9.,
-            74.,
+            font,
+            left + 14.,
+            40.,
             34.,
             false,
         );
-        ui.ink(ink, 1.);
-        ui.label(["Wi-Fi", "Bluetooth"][i], BODY, left + 50., 65., 90., true);
+        ui.ink(network, 1.);
+        ui.label(["Wi-Fi", "Bluetooth"][i], BODY, left + 56., 31., 78., true);
         let status = if hw.pending == Some(i) {
             "Ожидание"
         } else {
             match hw.on[i] {
-                None => "Настройки",
+                None => "Открыть",
                 Some(true) => "Вкл.",
                 _ => "Выкл.",
             }
         };
-        ui.ink(ink, 0.78);
-        ui.label(status, BODY, left + 50., 84., 90., true);
-        let row = 136. + 44. * i as f32;
-        ui.ink(ink, 1.);
+        ui.ink(network, 0.78);
+        ui.label(status, BODY, left + 56., 50., 78., true);
+        let row = 117. + 44. * i as f32;
+        ui.ink(levels, 1.);
         ui.label(
             if i == 1 {
                 "\u{e706}"
@@ -771,7 +942,7 @@ unsafe fn controls(ui: &Ui, hw: &Hardware, p: &Layout) {
             } else {
                 "\u{e767}"
             },
-            ICON,
+            font,
             17.,
             row,
             30.,
@@ -795,7 +966,7 @@ unsafe fn controls(ui: &Ui, hw: &Hardware, p: &Layout) {
                 238.,
                 true,
             );
-            ui.label("\u{e76c}", ICON, 273., row, 25., false)
+            ui.label("\u{e76c}", font, 273., row, 25., false)
         }
     }
     ui.label(
@@ -804,9 +975,9 @@ unsafe fn controls(ui: &Ui, hw: &Hardware, p: &Layout) {
         } else {
             "\u{e720}"
         },
-        ICON,
+        font,
         17.,
-        222.,
+        205.,
         30.,
         false,
     );
@@ -818,14 +989,16 @@ unsafe fn controls(ui: &Ui, hw: &Hardware, p: &Layout) {
         },
         BODY,
         52.,
-        222.,
+        205.,
         200.,
         true,
     );
-    ui.label("\u{e7f5}", ICON, 17., 263., 30., false);
-    ui.label(&hw.name, BODY, 52., 263., 215., true);
-    ui.label("\u{e76c}", ICON, 273., 263., 25., false);
+    ui.ink(media, 1.);
+    ui.label("\u{e7f5}", font, 17., 262., 30., false);
+    ui.label(&hw.name, BODY, 52., 262., 215., true);
+    ui.label("\u{e76c}", font, 273., 262., 25., false);
     for (i, s) in ["\u{e892}", "\u{e768}", "\u{e893}"].into_iter().enumerate() {
-        ui.label(s, ICON, 81. + 56. * i as f32, 301., 46., false)
+        ui.ink(if i == 1 { 1. } else { media }, 1.);
+        ui.label(s, font, 75. + 62. * i as f32, 298., 46., false)
     }
 }

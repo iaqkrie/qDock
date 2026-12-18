@@ -15,6 +15,20 @@ use windows::{
         UI::WindowsAndMessaging::*,
     },
 };
+// Center and half-size in popup coordinates, shared by rendering and hit testing.
+pub const ISLANDS: [[f32; 4]; 4] = [
+    [124., 40., 124., 40.],
+    [288., 40., 32., 32.],
+    [160., 161., 160., 71.],
+    [160., 283., 160., 41.],
+];
+
+#[repr(C)]
+pub struct GlassStyle {
+    pub optics: [f32; 4],
+    pub finish: [f32; 4],
+    pub tint: [f32; 4],
+}
 #[repr(C)]
 pub struct Layout {
     pub width: f32,
@@ -29,9 +43,10 @@ pub struct Layout {
     pub open: f32,
     pub hot: f32,
     pub light: f32,
-    pub hovered: f32,
-    pub pressed: f32,
     pub mic: f32,
+    pub buttons: [f32; 10],
+    pub islands: [[f32; 4]; 4],
+    pub island_light: [f32; 4],
     pub sound: f32,
     pub brightness: f32,
     pub sound_drag: f32,
@@ -55,15 +70,35 @@ pub struct Layout {
     pub panel: [f32; 4], // popup origin and XY scale in logical pixels
     pub lens: [f32; 4],  // local center, depth and pressure
     pub wake: [f32; 4],  // trailing displacement and pointer relative to lens
+    pub appearance: [f32; 4],
+    pub glass: GlassStyle,
+    pub strip: GlassStyle,
+    pub selector: [f32; 4],
+    pub accent: [f32; 3],
+    pub popup_scale: f32,
+    pub mic_color: [f32; 3],
+    pub clock_radius: f32,
     pub items: [[f32; 4]; 128],
     pub origins: [[f32; 4]; 128],
 }
 impl Default for Layout {
     fn default() -> Self {
-        unsafe { std::mem::zeroed() }
+        let prefs = crate::settings::Prefs::default();
+        Self {
+            islands: ISLANDS,
+            appearance: prefs.appearance(0.),
+            glass: prefs.style(prefs.center_style),
+            strip: prefs.style(prefs.bar_style),
+            selector: prefs.selector(),
+            accent: [0.015, 0.39, 0.97],
+            popup_scale: 1.,
+            mic_color: [0.05, 0.76, 0.35],
+            clock_radius: 30.,
+            ..unsafe { std::mem::zeroed() }
+        }
     }
 }
-const _: () = assert!(size_of::<Layout>() == 4288);
+const _: () = assert!(size_of::<Layout>() == 4560);
 pub struct Dib {
     dc: HDC,
     image: HBITMAP,
@@ -228,7 +263,8 @@ pub struct Glass {
     sampler: ID3D11SamplerState,
 }
 pub struct Frame {
-    dib: Dib,
+    pub dib: Dib,
+    contrast: [Contrast; 4],
     desktop: Texture,
     popup: Option<(Dib, Texture)>,
     output: ID3D11Buffer,
@@ -245,7 +281,7 @@ impl Atlas {
         &mut self,
         g: &Glass,
         p: &mut Layout,
-        icons: impl Iterator<Item = (u64, &'a [u32], f32, bool)>,
+        icons: impl Iterator<Item = (u64, &'a [u32], f32, f32)>,
     ) -> Result<()> {
         if self.loaded.len() < p.count as usize {
             let layers = p.count.next_multiple_of(8);
@@ -285,7 +321,7 @@ impl Atlas {
                 *serial = id;
                 dirty = true;
             }
-            p.items[i] = [zoom, running as u8 as f32, crop[2], crop[2]];
+            p.items[i] = [zoom, running, crop[2], crop[2]];
             p.origins[i] = [crop[0], crop[1], 0., 0.];
         }
         if dirty {
@@ -404,9 +440,9 @@ impl Glass {
             source: source.unwrap(),
         })
     }
-    unsafe fn frame(&self, w: u32, h: u32, bar: bool) -> Result<Frame> {
+    unsafe fn frame(&self, w: u32, h: u32) -> Result<Frame> {
         let dib = Dib::new(w as _, h as _)?;
-        let desktop = self.texture(w, h, 1, bar)?;
+        let desktop = self.texture(w, h, 1, true)?;
         let output = Self::buffer(
             &self.device,
             D3D11_BUFFER_DESC {
@@ -431,6 +467,7 @@ impl Glass {
             .CreateUnorderedAccessView(&output, None, Some(&mut target))?;
         Ok(Frame {
             dib,
+            contrast: Default::default(),
             desktop,
             popup: None,
             output,
@@ -450,37 +487,16 @@ impl Glass {
             .as_ref()
             .is_none_or(|f| f.dib.w != w as i32 || f.dib.h != h as i32);
         if resize {
-            *frame = Some(self.frame(w, h, p.bar > 0.)?)
+            *frame = Some(self.frame(w, h)?)
         }
         let f = frame.as_mut().unwrap();
         let c = &self.ctx;
         if fresh || resize {
             f.dib.capture(origin)?;
             c.UpdateSubresource(&f.desktop.input, 0, None, f.dib.data.cast(), w * 4, 0);
-            if p.bar > 0. {
-                c.GenerateMips(&f.desktop.source);
-                if p.tray > 0. || p.open > 0. {
-                    let left = if p.tray > 0. {
-                        p.center - 132.
-                    } else if p.calendar > 0. {
-                        p.width / p.scale * 0.5 - 160.
-                    } else {
-                        p.width / p.scale - 330.
-                    };
-                    let light = tone(
-                        &mut f.dib,
-                        p.scale,
-                        left,
-                        36.,
-                        if p.tray > 0. { 264. } else { 320. },
-                        if p.tray > 0. { p.tray_height } else { 324. },
-                    );
-                    p.light = if light > if p.light > 0. { 122. } else { 146. } {
-                        1.
-                    } else {
-                        0.
-                    };
-                }
+            c.GenerateMips(&f.desktop.source);
+            if p.tray > 0. || p.open > 0. {
+                p.update_contrast(&mut f.dib, &mut f.contrast);
             }
         }
         Ok(f)
@@ -494,10 +510,11 @@ impl Glass {
         paint: impl FnOnce(&Ui),
     ) -> Result<()> {
         // Supersample small labels and icons seen through the moving lens.
+        let density = p.scale * p.popup_scale;
         let s = if p.tray > 0. || p.calendar > 0. {
-            p.scale.max(2.)
+            density.max(2.)
         } else {
-            p.scale
+            density
         };
         let (w, h) = if p.tray > 0. {
             (264., 224.)
@@ -551,20 +568,110 @@ impl Glass {
         Ok(&mut f.dib)
     }
 }
+impl Layout {
+    fn update_contrast(&mut self, d: &mut Dib, contrast: &mut [Contrast; 4]) {
+        let width = self.width / self.scale;
+        let prefs = crate::settings::current();
+        let mode = crate::settings::Prefs::ink(if self.tray > 0. {
+            prefs.tray_text
+        } else if self.calendar > 0. {
+            prefs.calendar_text
+        } else {
+            prefs.center_text
+        });
+        let z = self.popup_scale;
+        if self.tray > 0. || self.calendar > 0. {
+            let rect = if self.tray > 0. {
+                [self.center - 132. * z, 36., 264. * z, self.tray_height * z]
+            } else {
+                [width * 0.5 - 160. * z, 36., 320. * z, 324. * z]
+            };
+            self.light = contrast[0].sample(d, self.scale, rect, mode, 1.);
+        } else {
+            for (i, [x, y, w, h]) in self.islands.into_iter().enumerate() {
+                self.island_light[i] = contrast[i].sample(
+                    d,
+                    self.scale,
+                    [
+                        width - 10. + (x - w - 320.) * z,
+                        36. + (y - h) * z,
+                        2. * w * z,
+                        2. * h * z,
+                    ],
+                    mode,
+                    1.,
+                );
+            }
+        }
+    }
+}
+
+pub fn ink(light: f32) -> f32 {
+    if light > 0.5 {
+        0.06
+    } else {
+        1.
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Contrast {
+    light: Option<bool>,
+    pending: bool,
+}
+impl Contrast {
+    pub fn sample(
+        &mut self,
+        d: &mut Dib,
+        s: f32,
+        [x, y, w, h]: [f32; 4],
+        mode: Option<bool>,
+        gain: f32,
+    ) -> f32 {
+        if let Some(light) = mode {
+            *self = Self::default();
+            return crate::flag(light);
+        }
+        let (cols, rows) = ((w / 16.).ceil() as i32, (h / 16.).ceil() as i32);
+        let (dx, dy) = (w / cols as f32, h / rows as f32);
+        let mut score = 0.;
+        for row in 0..rows {
+            for col in 0..cols {
+                let l = tone(d, s, x + col as f32 * dx, y + row as f32 * dy, dx, dy);
+                score += ((l * gain - 130.) / 48.).clamp(-1., 1.);
+            }
+        }
+        // Confirm a marginal change on the next capture, never keep the old colour indefinitely.
+        let light = score > 0.;
+        if let Some(old) = self.light {
+            if old != light && !self.pending && score.abs() < 0.18 * (cols * rows) as f32 {
+                self.pending = true;
+                return crate::flag(old);
+            }
+        }
+        self.pending = false;
+        self.light = Some(light);
+        crate::flag(light)
+    }
+}
+
+fn luma(pixel: u32) -> f32 {
+    0.2126 * ((pixel >> 16) & 255) as f32
+        + 0.7152 * ((pixel >> 8) & 255) as f32
+        + 0.0722 * (pixel & 255) as f32
+}
 pub fn tone(d: &mut Dib, s: f32, x: f32, y: f32, w: f32, h: f32) -> f32 {
     let mut sum = 0.;
     let mut n = 0;
     let (width, height) = (d.w, d.h);
     let pixels = d.pixels();
-    let step = if h > 30. { 16 } else { 2 };
+    let step = if h > 16. { 4 } else { 2 };
     for j in (0..h as i32).step_by(step) {
         for i in (0..w as i32).step_by(step) {
             let (a, b) = (((x + i as f32) * s) as i32, ((y + j as f32) * s) as i32);
             if (0..width).contains(&a) && (0..height).contains(&b) {
                 let c = pixels[(b * width + a) as usize];
-                sum += 0.2126 * ((c >> 16) & 255) as f32
-                    + 0.7152 * ((c >> 8) & 255) as f32
-                    + 0.0722 * (c & 255) as f32;
+                sum += luma(c);
                 n += 1;
             }
         }
@@ -575,13 +682,19 @@ pub fn tone(d: &mut Dib, s: f32, x: f32, y: f32, w: f32, h: f32) -> f32 {
 pub struct Ui {
     pub canvas: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
-    fonts: [IDWriteTextFormat; 4],
+    fonts: Vec<IDWriteTextFormat>,
     mask: Option<Dib>,
 }
-pub const BODY: usize = 0;
-pub const TITLE: usize = 1;
-pub const ICON: usize = 2;
-pub const HEADING: usize = 3;
+pub const BODY: usize = text_font(13);
+pub const TITLE: usize = text_font(14);
+pub const ICON: usize = icon_font(17);
+pub const HEADING: usize = text_font(18);
+pub const fn text_font(size: u16) -> usize {
+    (size - 11) as usize
+}
+pub const fn icon_font(size: u16) -> usize {
+    8 + (size - 14) as usize
+}
 impl Ui {
     pub unsafe fn new() -> Result<Self> {
         let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
@@ -617,15 +730,17 @@ impl Ui {
             f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             Ok(f)
         };
+        let mut fonts = Vec::with_capacity(15);
+        for size in 11..=18 {
+            fonts.push(font(w!("Segoe UI"), size as f32)?);
+        }
+        for size in 14..=20 {
+            fonts.push(font(w!("Segoe Fluent Icons"), size as f32)?);
+        }
         Ok(Self {
             canvas,
             brush,
-            fonts: [
-                font(w!("Segoe UI"), 13.)?,
-                font(w!("Segoe UI"), 14.)?,
-                font(w!("Segoe Fluent Icons"), 17.)?,
-                font(w!("Segoe UI"), 18.)?,
-            ],
+            fonts,
             mask: None,
         })
     }
@@ -641,7 +756,10 @@ impl Ui {
         self.bind(self.mask.as_ref().unwrap(), s)
     }
     unsafe fn bind(&self, d: &Dib, s: f32) -> Result<()> {
-        self.canvas.BindDC(d.dc, &rect(0, 0, d.w, d.h))?;
+        self.bind_dc(d.dc, rect(0, 0, d.w, d.h), s)
+    }
+    pub unsafe fn bind_dc(&self, dc: HDC, area: RECT, s: f32) -> Result<()> {
+        self.canvas.BindDC(dc, &area)?;
         self.canvas.SetDpi(s * 96., s * 96.);
         self.canvas.BeginDraw();
         self.canvas.Clear(None);
@@ -652,18 +770,20 @@ impl Ui {
     pub unsafe fn ink(&self, c: f32, a: f32) {
         self.color([c; 3], a)
     }
+    pub unsafe fn symbol(&self, bitmap: &ID2D1Bitmap, bounds: &D2D_RECT_F) {
+        let mode = self.canvas.GetAntialiasMode();
+        self.canvas.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        self.canvas.FillOpacityMask(
+            bitmap,
+            &self.brush,
+            D2D1_OPACITY_MASK_CONTENT_GRAPHICS,
+            Some(bounds),
+            None,
+        );
+        self.canvas.SetAntialiasMode(mode);
+    }
     pub unsafe fn color(&self, [r, g, b]: [f32; 3], a: f32) {
         self.brush.SetColor(&D2D1_COLOR_F { r, g, b, a })
-    }
-    pub unsafe fn contrast(&self, d: &mut Dib, s: f32, x: f32, y: f32, r: f32) {
-        self.ink(
-            if tone(d, s, x - r, y - 5., r * 2., 10.) > 145. {
-                0.055
-            } else {
-                1.
-            },
-            1.,
-        )
     }
     pub unsafe fn label(&self, value: &str, font: usize, x: f32, y: f32, width: f32, left: bool) {
         let f = &self.fonts[font];
@@ -708,33 +828,51 @@ impl Ui {
         self.canvas.EndDraw(None, None)?;
         let _ = GdiFlush();
         // The lower bevel stays visible even when the center is nearly transparent.
-        let mask = self.mask.as_ref().unwrap();
-        for (row, line) in d
-            .pixels()
-            .chunks_exact_mut(mask.w as usize)
-            .take(mask.h as usize)
-            .enumerate()
-        {
-            let depth = (mask.h as f32 - row as f32 - 0.5) * 28. / mask.h as f32;
+        let mask = self.mask.as_mut().unwrap();
+        let (w, h) = (mask.w as usize, mask.h as usize);
+        let glyphs = mask.pixels();
+        for (row, line) in d.pixels().chunks_exact_mut(w).take(h).enumerate() {
+            let depth = (h as f32 - row as f32 - 0.5) * 28. / h as f32;
             let edge = (1. - depth / 7.).clamp(0., 1.);
             let alpha = (105. + 139. * matte + 150. * edge * edge).clamp(1., 255.) as u32;
             for c in line {
                 *c = premultiply(*c, alpha)
             }
         }
-        for (&src, dst) in self.mask.as_mut().unwrap().pixels().iter().zip(d.pixels()) {
+        for (i, (&src, dst)) in glyphs.iter().zip(d.pixels()).enumerate() {
             let alpha = src >> 24;
-            if alpha == 0 {
-                continue;
+            // Keep the strip transparent except at strokes that would disappear into the desktop.
+            if alpha < 240 && i >= w && i + w < glyphs.len() && (1..w - 1).contains(&(i % w)) {
+                let edge = glyphs[i - w]
+                    .max(glyphs[i + w])
+                    .max(glyphs[i - 1])
+                    .max(glyphs[i + 1]);
+                let a = edge >> 24;
+                if a > 90 {
+                    let light = luma(edge) > a as f32 * 0.5;
+                    let bg = luma(*dst) / (*dst >> 24).max(1) as f32;
+                    let need = if light { bg } else { 1. - bg };
+                    let halo = (a as f32 * (need - 0.42).max(0.) * 1.2) as u32;
+                    if halo > 0 {
+                        *dst = over(premultiply(if light { 0 } else { 0xffffff }, halo), *dst);
+                    }
+                }
             }
-            let mut result = src;
-            for shift in [0, 8, 16, 24] {
-                result += ((((*dst >> shift) & 255) * (255 - alpha) + 127) / 255) << shift;
+            if alpha > 0 {
+                *dst = over(src, *dst);
             }
-            *dst = result;
         }
         Ok(())
     }
+}
+
+fn over(src: u32, dst: u32) -> u32 {
+    let remaining = 255 - (src >> 24);
+    let mut result = src;
+    for shift in [0, 8, 16, 24] {
+        result += ((((dst >> shift) & 255) * remaining + 127) / 255) << shift;
+    }
+    result
 }
 
 fn premultiply(pixel: u32, a: u32) -> u32 {
@@ -752,11 +890,53 @@ fn strip_colors_use_premultiplied_alpha() {
 }
 
 #[test]
+fn popup_style_does_not_change_the_strip() -> Result<()> {
+    unsafe {
+        let g = Glass::with_driver(D3D_DRIVER_TYPE_WARP)?;
+        let mut f = g.frame(420, 480)?;
+        let bg: Vec<u32> = (0..420 * 480)
+            .map(|i| {
+                if i % 420 / 7 % 2 == 0 {
+                    0xff479bc5
+                } else {
+                    0xffb93c1a
+                }
+            })
+            .collect();
+        g.ctx
+            .UpdateSubresource(&f.desktop.input, 0, None, bg.as_ptr().cast(), 420 * 4, 0);
+        g.ctx.GenerateMips(&f.desktop.source);
+        let prefs = crate::settings::Prefs::default();
+        let mut p = Layout {
+            width: 420.,
+            height: 480.,
+            scale: 1.,
+            bar: 1.,
+            open: 1.,
+            calendar: 1.,
+            panel: [10., 36., 1.25, 1.25],
+            popup_scale: 1.25,
+            ..Default::default()
+        };
+        let regular = g.draw(&mut f, &p, None)?.pixels().to_vec();
+        p.glass = prefs.style(0);
+        let clear = g.draw(&mut f, &p, None)?.pixels().to_vec();
+        assert!(regular[..420 * 28] == clear[..420 * 28]);
+        let center = 420 * 240 + 180;
+        assert!(regular[center..center + 60] != clear[center..center + 60]);
+        p.strip = prefs.style(1);
+        let strip = g.draw(&mut f, &p, None)?.pixels();
+        assert!(clear[..420 * 28] != strip[..420 * 28]);
+        assert!(clear[420 * 28..] == strip[420 * 28..]);
+        Ok(())
+    }
+}
+#[test]
 fn material_changes_without_moving_strip() -> Result<()> {
     unsafe {
         // WARP runs the actual shader on synthetic input, independent of the desktop.
         let g = Glass::with_driver(D3D_DRIVER_TYPE_WARP)?;
-        let mut frame = g.frame(640, 96, true)?;
+        let mut frame = g.frame(640, 96)?;
         let white = vec![0xffffffffu32; 640 * 96];
         g.ctx.UpdateSubresource(
             &frame.desktop.input,
@@ -829,7 +1009,7 @@ fn lens_tracks_fractional_pixels_without_moving_the_icons() -> Result<()> {
     unsafe {
         let g = Glass::with_driver(D3D_DRIVER_TYPE_WARP)?;
         let mut ui = Ui::new()?;
-        let mut f = g.frame(320, 128, true)?;
+        let mut f = g.frame(320, 128)?;
         let bg = vec![0xff263548u32; 320 * 128];
         g.ctx
             .UpdateSubresource(&f.desktop.input, 0, None, bg.as_ptr().cast(), 320 * 4, 0);
@@ -868,7 +1048,7 @@ fn lens_tracks_fractional_pixels_without_moving_the_icons() -> Result<()> {
 fn pressed_lenses_are_local_to_controls() -> Result<()> {
     unsafe {
         let g = Glass::with_driver(D3D_DRIVER_TYPE_WARP)?;
-        let mut f = g.frame(360, 388, true)?;
+        let mut f = g.frame(360, 388)?;
         let bg = vec![0xff203241u32; 360 * 388];
         g.ctx
             .UpdateSubresource(&f.desktop.input, 0, None, bg.as_ptr().cast(), 360 * 4, 0);
@@ -892,9 +1072,9 @@ fn pressed_lenses_are_local_to_controls() -> Result<()> {
         p.sound_drag = 1.;
         p.mic_press = 1.;
         let pressed = g.draw(&mut f, &p, None)?.pixels().to_vec();
-        let sound = 172 * 360 + 178;
-        let mic = 258 * 360 + 306;
-        let brightness = 216 * 360 + 178;
+        let sound = 153 * 360 + 178;
+        let mic = 241 * 360 + 306;
+        let brightness = 197 * 360 + 178;
         assert_ne!(pressed[sound], rest[sound]);
         assert_ne!(pressed[mic], rest[mic]);
         assert_eq!(pressed[brightness], rest[brightness]);
@@ -906,10 +1086,205 @@ fn pressed_lenses_are_local_to_controls() -> Result<()> {
         let calendar = g.draw(&mut f, &p, None)?.pixels().to_vec();
         assert_ne!(calendar[brightness], rest[brightness]);
         assert_eq!(calendar[sound], calendar[brightness]);
-        p.lens = [158., 136., 1., 0.];
+        p.lens = [158., 117., 1., 0.];
         let hover = g.draw(&mut f, &p, None)?.pixels();
         assert_ne!(calendar[sound], hover[sound]);
         assert_eq!(calendar[brightness], hover[brightness]);
+        Ok(())
+    }
+}
+
+#[test]
+fn pointer_lights_glass_without_displacing_the_backdrop() -> Result<()> {
+    unsafe {
+        let g = Glass::with_driver(D3D_DRIVER_TYPE_WARP)?;
+        let mut f = g.frame(360, 388)?;
+        let bg: Vec<u32> = (0..360 * 388)
+            .map(|i| {
+                if (i % 360) / 22 % 2 == 0 {
+                    0xff203870
+                } else {
+                    0xff982143
+                }
+            })
+            .collect();
+        g.ctx
+            .UpdateSubresource(&f.desktop.input, 0, None, bg.as_ptr().cast(), 360 * 4, 0);
+        g.ctx.GenerateMips(&f.desktop.source);
+        let mut p = Layout {
+            width: 360.,
+            height: 388.,
+            scale: 1.,
+            bar: 1.,
+            open: 1.,
+            calendar: 1.,
+            panel: [20., 36., 1., 1.],
+            ..Default::default()
+        };
+        p.pointer = [-500., 500.];
+        let left = g.draw(&mut f, &p, None)?.pixels().to_vec();
+        p.pointer = [900., 500.];
+        let right = g.draw(&mut f, &p, None)?.pixels();
+        assert!(left == right);
+        let center = 198 * 360 + 180;
+        p.pointer = [180., 198.];
+        let lit = g.draw(&mut f, &p, None)?.pixels();
+        assert!(lit[center] > left[center]);
+        assert_eq!(lit[72 * 360 + 55], left[72 * 360 + 55]);
+        let shadow = 198 * 360 + 17;
+        assert!(lit[shadow] >> 24 > 0);
+        p.glass.finish[1] = 0.;
+        p.appearance[0] = 0.;
+        let disabled = g.draw(&mut f, &p, None)?.pixels();
+        assert_eq!(disabled[center], left[center]);
+        assert_eq!(disabled[shadow], 0);
+        p.glass.optics[0] = 1.;
+        let blurred = g.draw(&mut f, &p, None)?.pixels();
+        assert_ne!(blurred[center], left[center]);
+        Ok(())
+    }
+}
+
+#[test]
+fn contrast_tracks_each_group_independently() -> Result<()> {
+    unsafe {
+        let mut d = Dib::new(320, 388)?;
+        d.pixels().fill(0xff171832);
+        for row in d
+            .pixels()
+            .as_chunks_mut::<320>()
+            .0
+            .iter_mut()
+            .skip(36)
+            .take(80)
+        {
+            row[..248].fill(0xffffdd42);
+        }
+        let mut p = Layout {
+            width: 330.,
+            scale: 1.,
+            open: 1.,
+            ..Default::default()
+        };
+        p.update_contrast(&mut d, &mut Default::default());
+        assert_eq!(p.island_light, [1., 0., 0., 0.]);
+        Ok(())
+    }
+}
+
+#[test]
+fn white_icon_becomes_dark_on_white_without_filling_transparent_pixels() -> Result<()> {
+    unsafe {
+        let ui = Ui::new()?;
+        let mut d = Dib::new(16, 16)?;
+        let mut source = [0xffffffffu32; 256];
+        source[0] = 0;
+        source[1] = 0x80808080;
+        let icon = ui.canvas.CreateBitmap(
+            D2D_SIZE_U {
+                width: 16,
+                height: 16,
+            },
+            Some(source.as_ptr().cast()),
+            64,
+            &D2D1_BITMAP_PROPERTIES {
+                pixelFormat: ui.canvas.GetPixelFormat(),
+                dpiX: 96.,
+                dpiY: 96.,
+            },
+        )?;
+        ui.bind(&d, 1.)?;
+        ui.ink(0.06, 1.);
+        ui.symbol(
+            &icon,
+            &D2D_RECT_F {
+                left: 0.,
+                top: 0.,
+                right: 16.,
+                bottom: 16.,
+            },
+        );
+        ui.canvas.EndDraw(None, None)?;
+        let _ = GdiFlush();
+        let pixels = d.pixels();
+        assert_eq!(pixels[0], 0);
+        assert_eq!(pixels[1] >> 24, 128);
+        assert_eq!(pixels[2] >> 24, 255);
+        assert!(pixels[2] & 255 < 24);
+        Ok(())
+    }
+}
+
+#[test]
+fn calendar_ink_ignores_a_single_marginal_change_but_recovers() -> Result<()> {
+    unsafe {
+        let mut d = Dib::new(320, 388)?;
+        let mut p = Layout {
+            width: 320.,
+            scale: 1.,
+            calendar: 1.,
+            ..Default::default()
+        };
+        let mut contrast = Default::default();
+        for (cols, expected) in [(11, 1.), (9, 1.), (11, 1.), (7, 0.), (11, 0.), (11, 1.)] {
+            for row in d.pixels().as_chunks_mut::<320>().0 {
+                row.fill(0xff171832);
+                row[..cols * 16].fill(0xffffffff);
+            }
+            p.update_contrast(&mut d, &mut contrast);
+            assert_eq!(p.light, expected, "{cols} of 20 columns are bright");
+        }
+        Ok(())
+    }
+}
+#[test]
+fn clock_ink_returns_after_a_window_leaves() -> Result<()> {
+    unsafe {
+        let mut d = Dib::new(42, 28)?;
+        d.pixels().fill(0xff868686);
+        let mut c = Contrast::default();
+        let mut sample = |gain, mode| ink(c.sample(&mut d, 1., [0., 6., 42., 16.], mode, gain));
+        assert_eq!(sample(1., None), 0.06);
+        assert_eq!(sample(0.765, None), 1.);
+        assert_eq!(sample(1., None), 1.);
+        assert_eq!(sample(1., None), 0.06);
+        assert_eq!(sample(1., Some(false)), 1.);
+        assert_eq!(sample(1., None), 0.06);
+        Ok(())
+    }
+}
+
+#[test]
+fn low_contrast_ink_keeps_its_color_and_lifts_only_the_edge() -> Result<()> {
+    unsafe {
+        let g = Glass::with_driver(D3D_DRIVER_TYPE_WARP)?;
+        let mut ui = Ui::new()?;
+        let mut f = g.frame(360, 388)?;
+        let bg = vec![0xff080808u32; 360 * 388];
+        g.ctx
+            .UpdateSubresource(&f.desktop.input, 0, None, bg.as_ptr().cast(), 360 * 4, 0);
+        g.ctx.GenerateMips(&f.desktop.source);
+        let p = Layout {
+            width: 360.,
+            height: 388.,
+            scale: 1.,
+            bar: 1.,
+            open: 1.,
+            calendar: 1.,
+            light: 1.,
+            panel: [20., 36., 1., 1.],
+            ..Default::default()
+        };
+        let plain = g.draw(&mut f, &p, None)?.pixels().to_vec();
+        g.popup(&mut f, &mut ui, &p, |ui| {
+            ui.ink(ink(p.light), 1.);
+            ui.rounded(150., 150., 20., 20., 0.);
+        })?;
+        let drawn = g.draw(&mut f, &p, None)?.pixels();
+        let center = 196 * 360 + 180;
+        assert!(drawn[center] & 255 < 24);
+        assert!((drawn[center + 10] & 255) > (plain[center + 10] & 255) + 40);
+        assert_eq!(drawn[center + 24], plain[center + 24]);
         Ok(())
     }
 }

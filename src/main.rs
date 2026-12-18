@@ -4,6 +4,7 @@ mod calendar;
 mod dock;
 mod graphics;
 mod hardware;
+mod settings;
 mod tray;
 use graphics::*;
 use qdock::*;
@@ -42,15 +43,23 @@ fn config(kind: &str) -> Result<PathBuf> {
     let root = std::env::var_os("LOCALAPPDATA").ok_or_else(|| Error::from(E_FAIL))?;
     Ok(PathBuf::from(root).join(format!("qDock-{kind}.txt")))
 }
+fn save_file(kind: &str, bytes: &[u8]) -> Result<()> {
+    write_file(&config(kind)?, bytes)
+}
+fn write_file(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_added_extension(format!("{}.tmp", std::process::id()));
+    let mut file = std::fs::File::create_new(&tmp)?;
+    let result = file.write_all(bytes);
+    drop(file);
+    if let Err(e) = result.and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
 fn save(kind: &str, bytes: &[u8]) {
-    let result = (|| -> Result<()> {
-        let path = config(kind)?;
-        let tmp = path.with_extension("txt.tmp");
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(tmp, path)?;
-        Ok(())
-    })();
-    if let Err(e) = result {
+    if let Err(e) = save_file(kind, bytes) {
         alert(&format!("Не удалось сохранить закрепления\n{e}"))
     }
 }
@@ -82,6 +91,11 @@ impl Spring {
         true
     }
     fn popup(&mut self, open: bool, rate: f32, dt: f32) -> bool {
+        if settings::current().flow == 1 {
+            let changed = self.v != flag(open);
+            *self = Self::at(flag(open));
+            return changed;
+        }
         if open {
             return self.elastic(1., rate, dt);
         }
@@ -113,10 +127,12 @@ struct Lens {
 }
 impl Lens {
     fn update(&mut self, hover: Option<[f32; 2]>, mouse: [f32; 2], pressed: bool, dt: f32) -> bool {
+        let prefs = settings::current();
+        let dt = dt * prefs.response as f32 / 100.;
         let mut moving = false;
         if let Some(center) = hover {
             for (j, center) in center.into_iter().enumerate() {
-                let target = center + (mouse[j] - center) * 0.30;
+                let target = center + (mouse[j] - center) * (prefs.attraction as f32 * 0.006);
                 if self.body[2].v == 0. {
                     self.body[j] = Spring::at(target);
                     self.tail[j] = Spring::at(target)
@@ -136,7 +152,12 @@ impl Lens {
     }
     fn write(&self, p: &mut Layout, x: f32, y: f32) {
         let [cx, cy, depth, press] = self.body.map(|v| v.v);
-        p.lens = [cx, cy, depth.max(0.), press.max(0.)];
+        p.lens = [
+            cx,
+            cy,
+            depth.max(0.),
+            press.max(0.) * settings::current().pressure as f32 / 60.,
+        ];
         p.wake = [cx - self.tail[0].v, cy - self.tail[1].v, x - cx, y - cy];
     }
 }
@@ -311,6 +332,8 @@ unsafe fn run() -> Result<()> {
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
     RoInitialize(RO_INIT_SINGLETHREADED)?;
+    settings::load();
+    let mut prefs = settings::current();
     let h = window(w!("qDock"), false)?;
     let top = window(w!("qDockTopBar"), true)?;
     let g = Glass::new()?;
@@ -433,6 +456,16 @@ unsafe fn run() -> Result<()> {
             dock.scan(preview);
             last_scan = Some(now);
         }
+        let next = settings::current();
+        if prefs != next {
+            if prefs.dock_size != next.dock_size {
+                dock.layout(preview);
+            }
+            prefs = next;
+            dock.next = 0;
+            bar.next = 0;
+        }
+        let dt = dt * prefs.speed();
         let mut moving = dock.draw(h, &g, cursor, now, dt, false)?;
         if dock.full {
             bar.hide(top)

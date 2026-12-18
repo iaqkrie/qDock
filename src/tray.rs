@@ -9,13 +9,45 @@ use windows::Win32::{
     UI::Shell::*,
 };
 const PAGE: usize = 24;
+struct Icon {
+    bitmap: ID2D1Bitmap,
+    monochrome: bool,
+}
+
+// WIC returns premultiplied BGRA. Only recolour neutral silhouettes, never coloured logos.
+fn monochrome(pixels: &[u8]) -> bool {
+    let mut darkest = 255;
+    let mut brightest = 0;
+    for &[b, g, r, a] in pixels.as_chunks::<4>().0 {
+        if a < 64 {
+            continue;
+        }
+        if r.max(g).max(b) - r.min(g).min(b) > 12 {
+            return false;
+        }
+        let value = u32::from(g) * 255 / u32::from(a);
+        darkest = darkest.min(value);
+        brightest = brightest.max(value);
+    }
+    darkest <= brightest && (darkest > 190 || brightest < 65)
+}
+
+#[test]
+fn white_symbols_keep_their_alpha_and_coloured_icons_keep_their_palette() {
+    assert!(monochrome(&[
+        0, 0, 0, 0, 100, 100, 100, 100, 255, 255, 255, 255
+    ]));
+    assert!(monochrome(&[0, 0, 0, 255]));
+    assert!(!monochrome(&[255, 255, 255, 255, 25, 90, 240, 255]));
+    assert!(!monochrome(&[0, 0, 0, 255, 255, 255, 255, 255]));
+}
 struct Entry {
     label: String,
     key: u32,
     legacy: u32,
     button: IUIAutomationElement,
     bounds: RECT,
-    image: Option<ID2D1Bitmap>,
+    image: Option<Icon>,
     score: (i32, u64),
 }
 #[derive(Default)]
@@ -354,13 +386,13 @@ impl Tray {
             self.toggle(e.key);
             return;
         }
-        self.open = false;
         let ok = if right {
             e.button
                 .cast::<IUIAutomationElement3>()
                 .and_then(|b| b.ShowContextMenu())
                 .is_ok()
         } else {
+            self.open = false;
             invoke(Some(&e.button))
         };
         if !ok {
@@ -431,40 +463,51 @@ impl Tray {
     unsafe fn icon(&self, ui: &Ui, i: Option<usize>, x: f32, y: f32, r: f32) {
         let entry = i.and_then(|i| self.entries.get(i));
         if let Some(img) = entry.and_then(|e| e.image.as_ref()) {
-            ui.canvas.DrawBitmap(
-                img,
-                Some(&D2D_RECT_F {
-                    left: x - r,
-                    top: y - r,
-                    right: x + r,
-                    bottom: y + r,
-                }),
-                1.,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                None,
-            )
+            let rect = D2D_RECT_F {
+                left: x - r,
+                top: y - r,
+                right: x + r,
+                bottom: y + r,
+            };
+            if img.monochrome {
+                ui.symbol(&img.bitmap, &rect)
+            } else {
+                ui.canvas.DrawBitmap(
+                    &img.bitmap,
+                    Some(&rect),
+                    1.,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                )
+            }
         } else {
             let c = entry.and_then(|e| e.label.chars().next()).unwrap_or('·');
             ui.label(&c.to_string(), BODY, x - r, y, 2. * r, false)
         }
     }
-    pub unsafe fn draw(&self, ui: &Ui, d: &mut Dib, p: &Layout) {
-        ui.contrast(d, p.scale, p.anchor, 14., 8.);
+    pub unsafe fn draw(&self, ui: &Ui, p: &Layout) {
+        let size = settings::current().bar_icon;
         ui.label(
             if self.open { "\u{e70e}" } else { "\u{e70d}" },
-            ICON,
+            icon_font(size),
             p.anchor - 12.,
             14.,
             24.,
             false,
         );
         for i in 0..self.pins.len() {
-            ui.contrast(d, p.scale, p.anchor - 26. * (i + 1) as f32, 14., 8.);
-            self.icon(ui, self.pinned(i), p.anchor - 26. * (i + 1) as f32, 14., 8.)
+            self.icon(
+                ui,
+                self.pinned(i),
+                p.anchor - 26. * (i + 1) as f32,
+                14.,
+                size as f32 * 8. / 17.,
+            )
         }
     }
-    pub unsafe fn draw_popup(&self, ui: &Ui, p: &Layout, now: u64) {
-        ui.ink(if p.light > 0. { 0.055 } else { 1. }, 1.);
+    pub unsafe fn draw_popup(&self, ui: &Ui, now: u64, ink: f32) {
+        let prefs = settings::current();
+        ui.ink(ink, 1.);
         for (i, e) in self
             .entries
             .iter()
@@ -474,7 +517,7 @@ impl Tray {
         {
             let x = 32. + 40. * (i % 6) as f32;
             let y = 32. + 40. * (i % PAGE / 6) as f32;
-            self.icon(ui, Some(i), x, y, 9.);
+            self.icon(ui, Some(i), x, y, prefs.tray_icon as f32 * 0.5);
             if self.pins.contains(&e.key) {
                 ui.dot(x, y + 14., 1.5)
             }
@@ -493,7 +536,7 @@ impl Tray {
                 false,
             )
         }
-        if now >= self.since + 620 && self.pressed.is_none() {
+        if prefs.tips == 1 && now >= self.since + prefs.tip_delay as u64 && self.pressed.is_none() {
             if let Some(e) = self.hover.and_then(|i| self.entries.get(i)) {
                 // Reserve the last 40 texture rows for the tooltip, below all icons.
                 let y = 205.;
@@ -564,7 +607,7 @@ impl Key {
         }
         String::from_utf16_lossy(&buf[..buf.iter().position(|&x| x == 0).unwrap_or(buf.len())])
     }
-    unsafe fn decode(&self, ui: &Ui, factory: &IWICImagingFactory) -> Result<ID2D1Bitmap> {
+    unsafe fn decode(&self, ui: &Ui, factory: &IWICImagingFactory) -> Result<Icon> {
         let bytes = self
             .bytes(w!("IconSnapshot"), RRF_RT_REG_BINARY, 1024 * 1024)
             .ok_or_else(|| Error::from(E_FAIL))?;
@@ -593,7 +636,15 @@ impl Key {
             0.,
             WICBitmapPaletteTypeCustom,
         )?;
-        ui.canvas.CreateBitmapFromWicBitmap(&convert, None)
+        let mut pixels = vec![0; (w * h * 4) as usize];
+        let monochrome = convert
+            .CopyPixels(std::ptr::null(), w * 4, &mut pixels)
+            .is_ok()
+            && monochrome(&pixels);
+        Ok(Icon {
+            bitmap: ui.canvas.CreateBitmapFromWicBitmap(&convert, None)?,
+            monochrome,
+        })
     }
     unsafe fn locate(&self, exe: &str, owners: &HashMap<String, Vec<HWND>>) -> Option<POINT> {
         let mut id = NOTIFYICONIDENTIFIER {

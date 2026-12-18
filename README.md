@@ -25,6 +25,19 @@ Keep `qDock.exe` and `qDockGuard.exe` in the same folder. Build both before runn
 
 Existing dock and tray pins are read from `%LOCALAPPDATA%\qDock-pins.txt` and `%LOCALAPPDATA%\qDock-tray.txt`.
 
+## Appearance
+
+Right-click the dock and select **Настройки qDock…**. Open the calendar, tray or Control Center and leave it open while adjusting the sliders. Changes appear immediately.
+
+- Choose **Clear** or **Regular** separately for the dock, top bar, tray, Control Center and calendar. Editing a material affects every surface using it. Each material has its own blur, refraction, edge thickness, highlights, saturation, shadow and tint.
+- Adjust sizes, colors and behavior on each element's page. The dock and popups scale from 85% to 125%, subject to screen space. The top bar stays 28 logical pixels high. Its clock and icon sizes can change independently.
+- **Линза** adjusts the hover lens shared by the calendar and tray. Each can turn it off independently. **Общие** controls animation speed, panel opening and highlights.
+- Use Page Up and Page Down to switch pages. Tab moves between controls. Left and Right change values. Hold Shift for single steps.
+
+**Экспорт…** writes the current preview to a portable `.qdock` file. **Импорт…** previews a validated profile or an earlier qDock settings text file. Neither includes pinned apps or tray pins.
+
+**Сбросить раздел** restores the current page. **Сбросить всё** restores all defaults. **Сохранить** saves the preview to `%LOCALAPPDATA%\qDock-settings.txt`. **Отмена**, Esc or closing the window discards the preview.
+
 ## Controls
 
 | Action | How to do it |
@@ -57,6 +70,7 @@ qDock uses Rust, Win32, Direct3D 11, Direct2D, and DirectWrite through the `wind
 | --- | --- |
 | `src/main.rs`, `src/lib.rs` | Window events, animation, settings and shared desktop state |
 | `src/guard.rs` | Taskbar visibility, work area and recovery |
+| `src/settings.rs`, `src/settings/schema.rs` | Appearance editor, live preview, setting bounds and portable profiles |
 | `src/dock.rs` | Dock layout, app shortcuts and window switching |
 | `src/bar.rs`, `src/tray.rs` | Top bar, system tray and Control Center |
 | `src/calendar.rs` | Calendar layout, date selection and month navigation |

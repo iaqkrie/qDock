@@ -1,5 +1,5 @@
 use crate::graphics::{Ui, BODY, HEADING, ICON, TITLE};
-use crate::{Lens, Spring};
+use crate::{graphics::text_font, settings, Lens, Spring};
 use windows::Win32::Graphics::Direct2D::{Common::D2D_RECT_F, D2D1_ANTIALIAS_MODE_ALIASED};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -123,6 +123,7 @@ pub struct Calendar {
     slide: Spring,
     wheel_delta: i32,
     pulse: Spring,
+    buttons: [Spring; 3],
     pub lens: Lens,
 }
 impl Calendar {
@@ -134,6 +135,7 @@ impl Calendar {
             slide: Spring::default(),
             wheel_delta: 0,
             pulse: Spring::default(),
+            buttons: Default::default(),
             lens: Lens::default(),
         }
     }
@@ -146,6 +148,9 @@ impl Calendar {
             .signum() as f32
     }
     pub fn click(&mut self, mut x: f32, y: f32) {
+        if let Some(i @ 42..=44) = hit(x, y) {
+            self.buttons[(i - 42) as usize].speed = -64.;
+        }
         let mut next = self.date;
         if let Some(i @ 0..=41) = hit(x, y) {
             x -= self.shift(i / 7);
@@ -184,9 +189,26 @@ impl Calendar {
         };
     }
     pub fn animate(&mut self, x: f32, y: f32, ready: bool, pressed: bool, dt: f32) -> bool {
-        let mut moving = self.slide.elastic(0., 18., dt);
+        let mut moving =
+            self.slide
+                .elastic(0., 18., dt * settings::current().month_speed as f32 / 100.);
         moving |= self.pulse.elastic(0., 21., dt);
-        let target = hit(x, y)
+        let hover = hit(x, y);
+        for (i, b) in self.buttons.iter_mut().enumerate() {
+            let active = ready && hover == Some(42 + i as i32);
+            moving |= b.elastic(
+                if !active {
+                    0.
+                } else if pressed {
+                    -1.
+                } else {
+                    1.
+                },
+                32.,
+                dt,
+            );
+        }
+        let target = hover
             .filter(|&i| i < 42 && ready && self.slide.v.abs() < 0.04)
             .and_then(|i| {
                 let shift = self.shift(i / 7);
@@ -203,12 +225,13 @@ impl Calendar {
                 .lens
                 .update(target, [x, y], pressed && target.is_some(), dt)
     }
-    pub unsafe fn draw(&self, ui: &Ui, light: bool, mouse: (f32, f32)) {
+    pub unsafe fn draw(&self, ui: &Ui, ink: f32) {
         let today = Date::today();
+        let prefs = settings::current();
+        let accent = settings::color(prefs.calendar_accent);
         let selected = self.date;
         let slide = self.slide.v;
-        let hover = hit(mouse.0, mouse.1);
-        let ink = if light { 0.065 } else { 1. };
+
         let m = selected.month as usize - 1;
         ui.ink(ink, 1. - slide.abs());
         ui.label(
@@ -221,15 +244,9 @@ impl Calendar {
         );
         for (i, s) in ["\u{e76b}", "\u{e76c}"].iter().enumerate() {
             let x = 245. + 40. * i as f32;
-            ui.ink(
-                ink,
-                if hover == Some(42 + i as i32) {
-                    0.22
-                } else {
-                    0.085
-                },
-            );
-            ui.dot(x, 29., 15.);
+            let motion = self.buttons[i].v;
+            ui.color(accent, 0.22 + motion.abs() * 0.32);
+            ui.dot(x, 29., 15. + motion * 1.6);
             ui.ink(ink, 0.96);
             ui.label(s, ICON, x - 15., 29., 30., false);
         }
@@ -239,11 +256,13 @@ impl Calendar {
         {
             if i >= 5 {
                 ui.color(
-                    if light {
-                        [0.76, 0.11, 0.20]
-                    } else {
-                        [1., 0.52, 0.55]
-                    },
+                    settings::color(prefs.weekend_accent).map(|c| {
+                        if ink < 0.5 {
+                            c
+                        } else {
+                            0.5 + c * 0.5
+                        }
+                    }),
                     1.,
                 )
             } else {
@@ -275,21 +294,18 @@ impl Calendar {
                 if !(-2. ..322.).contains(&x) {
                     continue;
                 }
+
                 if date == month {
                     let r = 15. + pulse;
                     ui.ink(0., 0.13);
                     ui.dot(x, y + 1.5, r);
-                    ui.color([0.025, 0.39, 0.96], 1.);
+                    ui.color(accent, 1.);
                     ui.dot(x, y, r);
                     ui.ink(1., 1.);
                 } else {
                     if date == today {
                         ui.color(
-                            if light {
-                                [0.0, 0.31, 0.85]
-                            } else {
-                                [0.42, 0.83, 1.]
-                            },
+                            accent.map(|c| if ink < 0.5 { c * 0.85 } else { 0.52 + c * 0.48 }),
                             1.,
                         );
                         ui.dot(x, y + 11., 1.9);
@@ -306,7 +322,14 @@ impl Calendar {
                         )
                     }
                 }
-                ui.label(&date.day.to_string(), BODY, x - 17., y, 34., false);
+                ui.label(
+                    &date.day.to_string(),
+                    text_font(prefs.date_size),
+                    x - 17.,
+                    y,
+                    34.,
+                    false,
+                );
             }
         };
         if slide * direction > 0. {
@@ -328,8 +351,9 @@ impl Calendar {
             170.,
             true,
         );
-        ui.ink(ink, if hover == Some(44) { 0.22 } else { 0.095 });
-        ui.rounded(207., 283., 92., 28., 14.);
+        let k = self.buttons[2].v;
+        ui.color(accent, 0.22 + k.abs() * 0.32);
+        ui.rounded(207. - k * 2., 283. - k, 92. + k * 4., 28. + k * 2., 14. + k);
         ui.ink(ink, 1.);
         ui.label("Сегодня", BODY, 207., 297., 92., false);
     }

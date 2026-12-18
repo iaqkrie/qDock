@@ -12,7 +12,7 @@ use windows::Win32::{
     UI::{Controls::Dialogs::*, Shell::*},
 };
 
-fn path_from(buf: &[u16]) -> PathBuf {
+pub(super) fn path_from(buf: &[u16]) -> PathBuf {
     OsString::from_wide(&buf[..buf.iter().position(|&x| x == 0).unwrap_or(buf.len())]).into()
 }
 fn decode(bytes: &[u8]) -> io::Result<Vec<PathBuf>> {
@@ -189,7 +189,7 @@ pub struct Dock {
     revealed: bool,
     pub matte: bool,
     pub full: bool,
-    next: u64,
+    pub(super) next: u64,
     previous: POINT,
     cache: HashMap<u32, PathBuf>,
     windows: Vec<RECT>,
@@ -339,11 +339,10 @@ impl Dock {
             i <= self.pinned || !a.windows.is_empty()
         });
         self.layout(preview);
-        self.blocked = self.windows.iter().any(|r| intersects(*r, self.zone));
     }
-    fn layout(&mut self, preview: bool) {
+    pub(super) fn layout(&mut self, preview: bool) {
         let s = screen();
-        self.scale = scale();
+        self.scale = scale() * settings::current().dock_size as f32 / 100.;
         let px = |n: f32| (n * self.scale).round() as i32;
         self.pitch = px(60.);
         self.slots = self
@@ -356,6 +355,7 @@ impl Dock {
         let y = s.bottom - px(96.) - px(if preview { 60. } else { 2. });
         self.pos = POINT { x, y };
         self.zone = rect(x + px(10.), y + px(10.), x + w - px(10.), y + px(86.));
+        self.blocked = self.windows.iter().any(|r| intersects(*r, self.zone));
     }
     fn hit(&self, p: POINT) -> Option<usize> {
         let x = p.x - self.pos.x - (22. * self.scale).round() as i32;
@@ -443,6 +443,7 @@ impl Dock {
                     menu.add(0, "", MF_SEPARATOR);
                 }
                 menu.add(3, "Добавить приложение…", MF_STRING);
+                menu.add(5, "Настройки qDock…", MF_STRING);
                 menu.add(4, "Выйти из qDock", MF_STRING);
                 match (menu.show(h, p), idx) {
                     (1, Some(i)) => self.apps[i].launch(h),
@@ -458,6 +459,7 @@ impl Dock {
                         changed = true
                     }
                     (3, _) => changed = self.add(h),
+                    (5, _) => settings::show(),
                     (4, _) => PostQuitMessage(0),
                     _ => {}
                 }
@@ -486,10 +488,11 @@ impl Dock {
             self.edge = None;
             return Ok(false);
         }
+        let prefs = settings::current();
         let bottom = screen().bottom;
         let over = (self.zone.left..self.zone.right).contains(&p.x);
         if over && p.y == bottom - 1 {
-            if now - *self.edge.get_or_insert(now) >= 110 {
+            if now - *self.edge.get_or_insert(now) >= prefs.reveal as u64 {
                 self.revealed = true
             }
         } else {
@@ -501,7 +504,7 @@ impl Dock {
         if now > self.leave || !self.blocked {
             self.revealed = false
         }
-        let hide = self.blocked && !self.revealed && self.drag.is_none();
+        let hide = prefs.hide == 0 && self.blocked && !self.revealed && self.drag.is_none();
         let sliding = self.slide.update(if hide { 98. } else { 0. }, 30., dt);
         if hide && self.slide.v >= 97.9 && !initial {
             if IsWindowVisible(h).as_bool() {
@@ -531,14 +534,26 @@ impl Dock {
             pointer: [(p.x - self.pos.x) as f32, (p.y - self.pos.y) as f32],
             pitch: self.pitch as _,
             count: self.slots as _,
+            appearance: prefs.appearance(0.),
+            glass: prefs.style(prefs.dock_style),
+            accent: settings::color(prefs.dock_accent),
             ..Default::default()
         };
         self.atlas.update(
             g,
             &mut params,
-            self.apps[self.first..][..self.slots]
-                .iter()
-                .map(|a| (a.id, a.icon.as_slice(), a.zoom.v, !a.windows.is_empty())),
+            self.apps[self.first..][..self.slots].iter().map(|a| {
+                (
+                    a.id,
+                    a.icon.as_slice(),
+                    a.zoom.v,
+                    if a.windows.is_empty() || prefs.marker == 2 {
+                        0.
+                    } else {
+                        1. + prefs.marker as f32
+                    },
+                )
+            }),
         )?;
         let frame = g.prepare(&mut self.frame, &mut params, self.pos, fresh)?;
         let dib = g.draw(frame, &params, Some(&self.atlas))?;
